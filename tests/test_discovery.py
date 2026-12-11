@@ -1,0 +1,108 @@
+import unittest
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, cast
+from unittest.mock import patch
+from urllib.parse import quote
+
+from mcp import ClientSession
+from mcp.shared.memory import create_connected_server_and_client_session
+from mcp.types import CallToolResult
+
+from baidu_course_mcp.baidu import folder_candidates, search_folders, walk_courses
+from baidu_course_mcp.server import build_server
+
+
+class FakeRemote:
+    def __init__(self, tree: dict[str, list[dict[str, Any]]]) -> None:
+        self.tree = tree
+        self.called: list[str] = []
+
+    async def call_tool(self, tool: str, args: dict[str, Any]) -> CallToolResult:
+        path = args["dir"]
+        self.called.append(path)
+        rows = self.tree[path] if int(args["page"]) == 1 else []
+        if tool == "file_keyword_search":
+            result = {"errno": 0, "list": rows, "has_more": 0}
+        else:
+            result = {"errno": 0, "data": {"list": rows}}
+        return CallToolResult(content=[], structuredContent=result)
+
+
+def entry(path: str, fsid: str, category: int) -> dict[str, Any]:
+    return {
+        "path": quote(path, safe=""),
+        "fsid": fsid,
+        "filename": path.split("/")[-1],
+        "category": category,
+    }
+
+
+class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_walks_selected_branch_and_keeps_parent_videos(self) -> None:
+        rows = {
+            "/课程": [entry("/课程/系列甲", "1", 6), entry("/课程/引言.mp4", "2", 1)],
+            "/课程/系列甲": [
+                entry("/课程/系列甲/章节", "3", 6),
+                entry("/课程/系列甲/课件.pdf", "4", 4),
+            ],
+            "/课程/系列甲/章节": [entry("/课程/系列甲/章节/第一集.mp4", "5", 1)],
+        }
+        remote = FakeRemote(rows)
+
+        @asynccontextmanager
+        async def connection(timeout: float = 90) -> AsyncIterator[ClientSession]:
+            yield cast(ClientSession, remote)
+
+        with patch("baidu_course_mcp.baidu.upstream", connection):
+            found = await walk_courses("/课程")
+        self.assertEqual(
+            {p: [x["fsid"] for x in v] for p, v in found.items()},
+            {"/课程": ["2"], "/课程/系列甲/章节": ["5"]},
+        )
+        self.assertEqual(set(remote.called), set(rows))
+
+    async def test_duplicate_exact_names_do_not_auto_select(self) -> None:
+        rows = [
+            entry("/甲/课程", "1", 6),
+            entry("/乙/课程", "2", 6),
+            entry("/甲/课程课件.mp4", "3", 1),
+            entry("/甲/课程扩展", "4", 6),
+        ]
+        remote = FakeRemote({"/": rows})
+
+        @asynccontextmanager
+        async def connection(timeout: float = 90) -> AsyncIterator[ClientSession]:
+            yield cast(ClientSession, remote)
+
+        with patch("baidu_course_mcp.baidu.upstream", connection):
+            result = (await search_folders(["课程"]))[0]
+        self.assertEqual(result["status"], "ambiguous")
+        self.assertIsNone(result["path"])
+        self.assertEqual(len(result["candidates"]), 3)
+        self.assertEqual(folder_candidates("课程", rows)[0]["match"], "exact")
+
+    async def test_mcp_tree_writes_manifests_to_original_folders(self) -> None:
+        tree = {
+            "/课程/系列甲": [entry("/课程/系列甲/第一集.mp4", "8", 1)],
+            "/课程/系列乙/进阶": [entry("/课程/系列乙/进阶/第二集.mp4", "9", 1)],
+        }
+        with TemporaryDirectory() as output:
+            root = Path(output).resolve()
+            server = build_server(root)
+            async with create_connected_server_and_client_session(server) as client:
+                with patch("baidu_course_mcp.server.walk_courses", return_value=tree):
+                    scan = await client.call_tool("scan_course_tree", {"folder": "/课程"})
+                self.assertFalse(scan.isError, scan.content)
+                result = await client.call_tool("course_tree_status", {"folder": "/课程"})
+                self.assertFalse(result.isError, result.content)
+            self.assertTrue((root / "课程" / "课程树.json").is_file())
+            self.assertTrue((root / "课程/系列甲/课程清单.json").is_file())
+            self.assertTrue((root / "课程/系列乙/进阶/课程清单.json").is_file())
+            status = result.structuredContent
+            self.assertIsNotNone(status)
+            assert status is not None
+            self.assertEqual(status["total"], 2)
+            self.assertEqual({row["folder"] for row in status["courses"]}, set(tree))

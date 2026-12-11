@@ -1,15 +1,19 @@
 """Read-only client for the official Baidu Netdisk MCP endpoint."""
 
 import asyncio
+from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 import getpass
 import json
 import os
 import re
 import sys
-from pathlib import Path
+import unicodedata
+from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from mcp import ClientSession
 from mcp.client.sse import sse_client
@@ -76,33 +80,140 @@ def response_object(result: CallToolResult) -> dict[str, Any]:
     return data
 
 
-async def list_course(folder: str) -> list[dict[str, Any]]:
-    if not folder.startswith("/") or folder.strip("/") == "":
-        raise ValueError("请指定一个课程的网盘绝对路径。")
+def absolute_folder(folder: str) -> str:
+    if not folder.startswith("/") or folder.startswith("//") or ".." in folder.split("/"):
+        raise ValueError("请指定有效的网盘绝对目录。")
+    return str(PurePosixPath(folder))
+
+
+@asynccontextmanager
+async def upstream(timeout: float = 90) -> AsyncIterator[ClientSession]:
     endpoint = ENDPOINT + "?" + urlencode({"access_token": credential()})
-    videos: dict[str, dict[str, Any]] = {}
     try:
-        async with asyncio.timeout(90), sse_client(endpoint) as streams:
+        async with asyncio.timeout(timeout), sse_client(endpoint) as streams:
             async with ClientSession(*streams) as session:
                 await session.initialize()
-                for page in range(1, 501):
-                    reply = await session.call_tool(
-                        "file_video_list", {"dir": folder, "page": page}
-                    )
-                    data = response_object(reply)["data"]
-                    rows = data["list"] if isinstance(data, dict) else data
-                    if not isinstance(rows, list):
-                        raise ValueError("课程分页返回了无法识别的列表。")
-                    if not rows:
-                        return list(videos.values())
-                    batch = {str(row["fsid"]): row for row in rows}
-                    if not batch.keys() - videos.keys():
-                        raise ValueError("百度返回了重复分页，课程清单可能不完整。")
-                    videos.update(batch)
+                yield session
     except ValueError:
         raise
     except Exception:
         raise ValueError(
-            "百度官方 MCP 连接失败。请检查凭证是否已获网盘权限、是否失效，及网络连接。"
+            "百度官方 MCP 请求失败。请检查凭证、网络和目录，或将较大的目录分批处理。"
         ) from None
-    raise ValueError("课程分页超过本次调用上限，请按子目录处理。")
+
+
+def unpack_rows(data: dict[str, Any]) -> list[dict[str, Any]]:
+    payload = data.get("data", data)
+    rows = payload.get("list") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("百度网盘返回了无法识别的文件列表。")
+    return rows
+
+
+async def page_items(
+    session: ClientSession, tool: str, args: dict[str, Any], search: bool = False
+) -> list[dict[str, Any]]:
+    items: dict[str, dict[str, Any]] = {}
+    for page in range(1, 501):
+        result = response_object(
+            await session.call_tool(tool, {**args, "page": str(page) if search else page})
+        )
+        rows = unpack_rows(result)
+        if not rows:
+            return list(items.values())
+        batch = {str(row["fsid"]): row for row in rows}
+        if not batch.keys() - items.keys():
+            raise ValueError("百度返回了重复分页，文件清单可能不完整。")
+        items.update(batch)
+        if search and result.get("has_more") in (0, "0", False):
+            return list(items.values())
+    raise ValueError("分页超过本次调用上限，请指定更小的目录范围。")
+
+
+async def list_course(folder: str) -> list[dict[str, Any]]:
+    folder = absolute_folder(folder)
+    if folder == "/":
+        raise ValueError("请指定一个课程的网盘绝对路径。")
+    async with upstream() as session:
+        return await page_items(session, "file_video_list", {"dir": folder})
+
+
+def _normal_name(value: str) -> str:
+    return unicodedata.normalize("NFKC", value).strip().casefold()
+
+
+def folder_candidates(query: str, rows: list[dict[str, Any]]) -> list[dict[str, str]]:
+    candidates = []
+    needle = _normal_name(query)
+    for row in rows:
+        if str(row.get("isdir")) != "1" and str(row.get("category")) != "6":
+            continue
+        value = row.get("path")
+        if not isinstance(value, str):
+            continue
+        path = absolute_folder(unquote(value))
+        name = PurePosixPath(path).name
+        normalized = _normal_name(name)
+        if needle in normalized:
+            rank = "exact" if normalized == needle else "partial"
+            candidates.append({"path": path, "name": name, "match": rank})
+    unique = {row["path"]: row for row in candidates}
+    return sorted(unique.values(), key=lambda row: (row["match"] != "exact", row["path"]))
+
+
+async def search_folders(names: list[str], within: str = "/") -> list[dict[str, Any]]:
+    within = absolute_folder(within)
+    if not names or any(not name.strip() or "/" in name for name in names):
+        raise ValueError("请提供一个或多个文件夹名称。")
+    results = []
+    async with upstream() as session:
+        for name in dict.fromkeys(value.strip() for value in names):
+            rows = await page_items(
+                session, "file_keyword_search", {"dir": within, "key": name, "num": "50"}, True
+            )
+            candidates = [
+                item
+                for item in folder_candidates(name, rows)
+                if PurePosixPath(item["path"]).is_relative_to(within)
+            ]
+            exact = [item for item in candidates if item["match"] == "exact"]
+            choices = exact or candidates
+            results.append(
+                {
+                    "query": name,
+                    "path": choices[0]["path"] if len(choices) == 1 else None,
+                    "status": "resolved"
+                    if len(choices) == 1
+                    else ("ambiguous" if choices else "missing"),
+                    "candidates": candidates,
+                }
+            )
+    return results
+
+
+async def walk_courses(folder: str) -> dict[str, list[dict[str, Any]]]:
+    folder = absolute_folder(folder)
+    if folder == "/":
+        raise ValueError("请先选择课程外层目录。")
+    pending = deque([folder])
+    seen = {folder}
+    found = {}
+    async with upstream(timeout=240) as session:
+        while pending:
+            path = pending.popleft()
+            rows = await page_items(session, "file_list", {"dir": path})
+            videos = []
+            for row in rows:
+                category = str(row.get("category"))
+                child = absolute_folder(unquote(str(row["path"])))
+                if str(PurePosixPath(child).parent) != path:
+                    raise ValueError("网盘返回了当前课程目录之外的文件，无法核对目录结构。")
+                if category == "6" or str(row.get("isdir")) == "1":
+                    if child not in seen:
+                        pending.append(child)
+                        seen.add(child)
+                elif category == "1":
+                    videos.append(row)
+            if videos:
+                found[path] = videos
+    return found
