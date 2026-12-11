@@ -16,6 +16,7 @@ from baidu_course_mcp.archive import (
 )
 from baidu_course_mcp.baidu import parse_credential
 from baidu_course_mcp.capture import Capture
+from baidu_course_mcp.progress import COURSE_REPORT, PROJECT_REPORT, refresh_progress
 
 
 class ArchiveTests(unittest.TestCase):
@@ -95,6 +96,49 @@ class ArchiveTests(unittest.TestCase):
             self.assertIn("未保存 8", result)
         self.assertEqual(archive_status(self.directory, self.episodes[0]), "saved")
         self.assertEqual(archive_status(self.directory, self.episodes[-1]), "missing")
+
+    def test_loopback_verifies_clipboard_body_before_writing(self) -> None:
+        capture = Capture(self.directory, self.episodes)
+        self.addCleanup(capture.close)
+        head = "这是本节课程文稿开头的核对文字"
+        anchor = "截断之前最后一句用来核对的文字"
+        evidence = json.dumps({"head": head, "anchor": anchor, "truncated": True})
+        for body in ("这是其他课程的正文和错误剪贴板" + anchor, head + "\n" + anchor):
+            request = Request(
+                capture.url, data=urlencode({"fsid": "7", "body": body, "witness": evidence}).encode()
+            )
+            with self.assertRaises(HTTPError) as failure:
+                urlopen(request, timeout=3)
+            self.assertEqual(failure.exception.code, 400)
+            self.assertEqual(archive_status(self.directory, self.episodes[0]), "missing")
+        body = head + "\n\n" + anchor + "\n\n课程结束。"
+        request = Request(
+            capture.url, data=urlencode({"fsid": "7", "body": body, "witness": evidence}).encode()
+        )
+        with urlopen(request, timeout=3) as reply:
+            self.assertIn("已保存并核对 7", reply.read().decode())
+        self.assertTrue((self.directory / self.episodes[0].filename).read_text().endswith(body + "\n"))
+
+    def test_every_save_updates_progress_and_reports_can_be_rebuilt(self) -> None:
+        overview = refresh_progress(self.root)
+        report = self.directory / COURSE_REPORT
+        self.assertIn("已保存 0 节，待处理 3 节", report.read_text())
+        capture = Capture(self.directory, self.episodes, self.root)
+        self.addCleanup(capture.close)
+        for position, episode in enumerate(self.episodes[:2], start=1):
+            request = Request(
+                capture.url, data=urlencode({"fsid": episode.fsid, "body": "本节完整正文。"}).encode()
+            )
+            with urlopen(request, timeout=3) as reply:
+                self.assertIn(f"已保存并核对 {episode.fsid}", reply.read().decode())
+            counts = f"已保存 {position} 节，待处理 {3 - position} 节"
+            self.assertIn(counts, report.read_text())
+            self.assertIn(counts, overview.read_text())
+        self.assertIn("下一项为 **10. 后一集**", report.read_text())
+        report.unlink()
+        overview.unlink()
+        self.assertEqual(refresh_progress(self.root), self.root / PROJECT_REPORT)
+        self.assertIn("已保存 2 节，待处理 1 节", report.read_text())
 
     def test_credential_url_restricts_provider(self) -> None:
         valid = "https://openapi.baidu.com/oauth/2.0/login_success#access_token=demo.123"

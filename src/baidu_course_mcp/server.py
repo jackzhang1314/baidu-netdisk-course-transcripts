@@ -1,6 +1,7 @@
 """Codex-facing MCP tools for course discovery, capture and archiving."""
 
 import argparse
+import asyncio
 import json
 import logging
 from pathlib import Path, PurePosixPath
@@ -9,7 +10,6 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from .archive import (
-    archive_status,
     atomic_write,
     course_path,
     episodes_for,
@@ -17,23 +17,64 @@ from .archive import (
     save_manifest,
 )
 from .baidu import absolute_folder, authorize, list_course, search_folders, walk_courses
+from .batch import prepare_batch, read_batch, select_folder
 from .capture import Capture
+from .progress import COURSE_REPORT, PROJECT_REPORT, episode_status, refresh_progress
 
 
 def build_server(root: Path) -> FastMCP:
     server = FastMCP("baidu-course-transcripts")
     capture: Capture | None = None
+    batch_lock = asyncio.Lock()
 
     async def find_course_folders(names: list[str], within: str = "/") -> list[dict[str, Any]]:
         """Find course folders by name. Duplicate exact matches return candidate paths."""
         return await search_folders(names, within)
 
+    async def prepare_course_batch(
+        names: list[str], within: str = "/", limit: int = 8, retry_unresolved: bool = False
+    ) -> dict[str, Any]:
+        """Resolve the next group of course names and save progress under a reusable batch ID."""
+        async with batch_lock:
+            return await prepare_batch(root, names, within, limit, retry_unresolved)
+
+    async def choose_course_batch_folder(batch_id: str, name: str, folder: str) -> dict[str, Any]:
+        """Remember a verified path from an ambiguous course's known candidates."""
+        async with batch_lock:
+            return select_folder(root, batch_id, name, folder)
+
+    def course_batch_status(batch_id: str) -> dict[str, Any]:
+        """Read a saved batch and reconcile its resolved folders with local archive manifests."""
+        batch = read_batch(root, batch_id)
+        courses: dict[str, dict[str, Any]] = {}
+        for request in batch["requests"]:
+            folder = request["path"]
+            if folder is None or folder in courses:
+                continue
+            index = course_path(root, folder) / "课程树.json"
+            if not index.is_file():
+                courses[folder] = {"status": "not_scanned"}
+                continue
+            try:
+                status = course_tree_status(folder)
+            except (OSError, ValueError, KeyError, TypeError):
+                courses[folder] = {"status": "needs_review"}
+                continue
+            count = status["total"]
+            state = "empty" if count == 0 else ("complete" if count == status["saved"] else "in_progress")
+            courses[folder] = {"status": state, **status}
+        return {**batch, "folders": courses}
+
     async def scan_course_tree(folder: str) -> dict[str, Any]:
         """Recursively inventory the selected folder and preserve original course hierarchy."""
         folder = absolute_folder(folder)
         courses = await walk_courses(folder)
+        reports = []
         for path, rows in courses.items():
-            save_manifest(course_path(root, path), path, episodes_for(rows))
+            directory = course_path(root, path)
+            episodes = episodes_for(rows)
+            save_manifest(directory, path, episodes)
+            reports.append((directory, episodes))
         outer = course_path(root, folder)
         outer.mkdir(parents=True, exist_ok=True)
         index = {"folder": folder, "courses": sorted(courses)}
@@ -42,6 +83,7 @@ def build_server(root: Path) -> FastMCP:
             json.dumps(index, ensure_ascii=False, indent=2) + "\n",
             replace=True,
         )
+        refresh_progress(root, reports)
         return course_tree_status(folder)
 
     def course_tree_status(folder: str) -> dict[str, Any]:
@@ -79,6 +121,7 @@ def build_server(root: Path) -> FastMCP:
         directory = course_path(root, folder, archive_name)
         episodes = episodes_for(await list_course(folder))
         save_manifest(directory, folder, episodes)
+        refresh_progress(root, [(directory, episodes)])
         return course_status(folder, archive_name)
 
     def course_status(folder: str, archive_name: str | None = None) -> dict[str, Any]:
@@ -89,7 +132,7 @@ def build_server(root: Path) -> FastMCP:
                 "fsid": e.fsid,
                 "title": e.title,
                 "filename": e.filename,
-                "status": archive_status(directory, e),
+                "status": episode_status(directory, e),
             }
             for e in episodes
         ]
@@ -97,15 +140,22 @@ def build_server(root: Path) -> FastMCP:
             "directory": str(directory),
             "total": len(rows),
             "saved": sum(row["status"] == "saved" for row in rows),
+            "progress": str(directory / COURSE_REPORT),
+            "overview": str(root / PROJECT_REPORT),
             "episodes": rows,
         }
+
+    def refresh_archive_progress() -> dict[str, str]:
+        """Rebuild local Markdown progress from all course manifests and actual files."""
+        return {"overview": str(refresh_progress(root))}
 
     def start_capture(folder: str, archive_name: str | None = None) -> dict[str, str]:
         """Start local single and batch forms for text from the visible player."""
         nonlocal capture
         directory, episodes = load_manifest(root, folder, archive_name)
+        refresh_progress(root, [(directory, episodes)])
         stop_capture()
-        capture = Capture(directory, episodes)
+        capture = Capture(directory, episodes, root)
         return {"url": capture.url, "batch_url": capture.batch_url, "directory": str(directory)}
 
     def stop_capture() -> str:
@@ -118,10 +168,14 @@ def build_server(root: Path) -> FastMCP:
 
     for tool in (
         find_course_folders,
+        prepare_course_batch,
+        choose_course_batch_folder,
+        course_batch_status,
         scan_course_tree,
         course_tree_status,
         scan_course,
         course_status,
+        refresh_archive_progress,
         start_capture,
         stop_capture,
     ):

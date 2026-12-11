@@ -92,17 +92,22 @@ def save_manifest(directory: Path, folder: str, episodes: list[Episode]) -> None
     atomic_write(path, json.dumps(document, ensure_ascii=False, indent=2) + "\n", replace=True)
 
 
-def load_manifest(
-    root: Path, folder: str, archive_name: str | None = None
-) -> tuple[Path, list[Episode]]:
-    directory = course_path(root, folder, archive_name)
+def read_manifest(directory: Path) -> tuple[str, list[Episode]]:
     path = directory / "课程清单.json"
     if not path.is_file():
         raise ValueError("请先运行 scan_course 创建课程清单。")
     data = json.loads(path.read_text(encoding="utf-8"))
-    if data["course"] != folder:
+    return data["course"], [Episode(**row) for row in data["episodes"]]
+
+
+def load_manifest(
+    root: Path, folder: str, archive_name: str | None = None
+) -> tuple[Path, list[Episode]]:
+    directory = course_path(root, folder, archive_name)
+    course, episodes = read_manifest(directory)
+    if course != folder:
         raise ValueError("归档目录对应另一门课程。")
-    return directory, [Episode(**row) for row in data["episodes"]]
+    return directory, episodes
 
 
 def header(episode: Episode) -> str:

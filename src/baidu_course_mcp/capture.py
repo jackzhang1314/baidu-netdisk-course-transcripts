@@ -10,9 +10,29 @@ from threading import Thread
 from urllib.parse import parse_qs
 
 from .archive import Episode, save_transcript
+from .progress import refresh_progress
 
 MAX_REQUEST = 4_000_000
 MAX_BATCH = 16
+
+
+def verify_witness(body: str, witness: str) -> None:
+    evidence = json.loads(witness)
+    if not isinstance(evidence, dict):
+        raise ValueError("核对信息必须是 JSON 对象。")
+    head, anchor, truncated = (
+        evidence.get("head"),
+        evidence.get("anchor"),
+        evidence.get("truncated"),
+    )
+    if not isinstance(head, str) or not isinstance(anchor, str) or not isinstance(truncated, bool):
+        raise ValueError("核对信息缺少开头、锚点或截断状态。")
+    head, anchor, normalized = ("".join(text.split()) for text in (head, anchor, body))
+    if len(head) < 12 or len(anchor) < 12 or not normalized.startswith(head):
+        raise ValueError("复制正文开头与当前课节不符。")
+    position = normalized.rfind(anchor)
+    if position < 0 or (truncated and position + len(anchor) >= len(normalized)):
+        raise ValueError("未验证复制正文越过截断点。")
 
 
 def decode_batch(payload: str) -> list[tuple[str, str]]:
@@ -35,7 +55,7 @@ def decode_batch(payload: str) -> list[tuple[str, str]]:
 
 
 class Capture:
-    def __init__(self, directory: Path, episodes: list[Episode]) -> None:
+    def __init__(self, directory: Path, episodes: list[Episode], root: Path | None = None) -> None:
         route = "/" + secrets.token_urlsafe(24)
         batch_route = route + "/batch"
         index = {episode.fsid: episode for episode in episodes}
@@ -50,7 +70,8 @@ class Capture:
 <textarea name="batch" required rows="12" cols="80"></textarea></label>"""
                 else:
                     fields = """<p><label>网盘文件 ID <input name="fsid" required></label></p>
-<p><label>文稿正文 <textarea name="body" required rows="12" cols="80"></textarea></label></p>"""
+<p><label>文稿正文 <textarea name="body" required rows="12" cols="80"></textarea></label></p>
+<p><label>文稿核对 JSON（可选） <input name="witness"></label></p>"""
                 content = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <title>本地课程文稿保存</title><h1>本地课程文稿保存</h1>
 <pre id="result">{html.escape(message)}</pre><form method="post" autocomplete="off">
@@ -87,8 +108,10 @@ class Capture:
                     fsid = fields["fsid"][0]
                     if fsid not in index:
                         raise ValueError("文件 ID 不在本课程清单中。")
-                    saved = save_transcript(directory, index[fsid], fields["body"][0])
-                    self.page(HTTPStatus.OK, f"已保存并核对 {fsid}，{saved['characters']} 字符")
+                    body = fields["body"][0]
+                    if "witness" in fields:
+                        verify_witness(body, fields["witness"][0])
+                    self.page(HTTPStatus.OK, self.save_episode(index[fsid], body))
                 except KeyError:
                     self.page(HTTPStatus.BAD_REQUEST, "缺少网盘文件 ID 或文稿正文。")
                 except ValueError as error:
@@ -108,14 +131,24 @@ class Capture:
                         messages.append(f"未保存 {fsid}，文件 ID 不在本课程清单")
                         continue
                     try:
-                        saved = save_transcript(directory, episode, body)
+                        message = self.save_episode(episode, body)
                     except ValueError as error:
                         messages.append(f"未保存 {fsid}，{error}")
                     except (OSError, UnicodeError):
                         messages.append(f"未保存 {fsid}，本地文件保存失败")
                     else:
-                        messages.append(f"已保存并核对 {fsid}，{saved['characters']} 字符")
+                        messages.append(message)
                 self.page(HTTPStatus.OK, "\n".join(messages))
+
+            def save_episode(self, episode: Episode, body: str) -> str:
+                saved = save_transcript(directory, episode, body)
+                receipt = f"已保存并核对 {episode.fsid}，{saved['characters']} 字符"
+                if root is not None:
+                    try:
+                        refresh_progress(root, [(directory, episodes)])
+                    except (OSError, ValueError):
+                        return receipt + "。进度文档暂未更新，可按本地清单重建。"
+                return receipt
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}{route}"

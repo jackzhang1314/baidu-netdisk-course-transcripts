@@ -106,3 +106,47 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             assert status is not None
             self.assertEqual(status["total"], 2)
             self.assertEqual({row["folder"] for row in status["courses"]}, set(tree))
+
+    async def test_hundred_names_resume_across_servers_and_skip_a_failed_lookup(self) -> None:
+        names = [f"课程{number:03}" for number in range(100)]
+        calls = []
+        fail_once = True
+
+        async def search(names: list[str], within: str) -> list[dict[str, Any]]:
+            nonlocal fail_once
+            name, = names
+            calls.append(name)
+            if name == "课程002" and fail_once:
+                fail_once = False
+                raise ValueError("模拟网络中断")
+            return [{"query": name, "path": f"/总目录/{name}", "status": "resolved", "candidates": []}]
+
+        with TemporaryDirectory() as output, patch("baidu_course_mcp.batch.search_folders", search):
+            root = Path(output).resolve()
+            batch_id = ""
+            for offset in range(0, 100, 10):
+                async with create_connected_server_and_client_session(build_server(root)) as client:
+                    reply = await client.call_tool(
+                        "prepare_course_batch", {"names": names, "limit": 10}
+                    )
+                    self.assertFalse(reply.isError, reply.content)
+                    data = reply.structuredContent
+                    assert data is not None
+                    batch_id = data["batch_id"]
+                    self.assertEqual(len(calls), offset + 10)
+            async with create_connected_server_and_client_session(build_server(root)) as client:
+                status = await client.call_tool("course_batch_status", {"batch_id": batch_id})
+                self.assertFalse(status.isError, status.content)
+                state = status.structuredContent
+                assert state is not None
+                self.assertEqual(state["requests"][2]["status"], "search_error")
+                self.assertEqual(len(state["folders"]), 99)
+                retry = await client.call_tool(
+                    "prepare_course_batch", {"names": names[::-1], "retry_unresolved": True}
+                )
+                self.assertFalse(retry.isError, retry.content)
+                result = retry.structuredContent
+                assert result is not None
+                self.assertEqual(result["batch_id"], batch_id)
+                self.assertTrue(all(row["status"] == "resolved" for row in result["requests"]))
+                self.assertEqual(calls, names + [names[2]])
