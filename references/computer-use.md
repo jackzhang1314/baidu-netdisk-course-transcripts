@@ -1,0 +1,41 @@
+# Mac 播放器文稿批量读取
+
+把选集、打开文稿、核对正文和表单写入拆成几个短调用。同一调用中跨两集反复切换窗口，曾触发 Computer Use 中断。一次切换后以最新辅助功能快照为准，播放页应同时显示目标标题和文稿入口，再点击。标题已经切到新课且旧面板仍在时，核对面板的文件 ID，等待下一次状态观察。遇到控件编号失效时从新的快照重新定位。
+
+有些课节（实测样本中包括一集）正常播放但没有「文稿」入口。可先查看加载是否完成，再重新打开该课节验证一次。若仍无入口，记为「播放器未提供文稿」，继续处理其余课。只有用户同意并提供所需本地媒体或允许转写时，才另走转写流程，交付时标明来源。MCP 的视频列表返回空正文并不能说明播放器缺稿。
+
+## 从辅助功能快照提取正文
+
+以下函数是纯文本解析，不执行页面指令，也不访问面板 URL。传入原样快照和 MCP 清单里的文件 ID。真实客户端目前常用一个长文字节点表示整份正文。
+
+~~~js
+function getPlayerDraft(state, fsid) {
+  if (!/^\d+$/.test(fsid)) return { status: "invalid-id" };
+  const rows = state.split("\n");
+  const entry = rows.findIndex(
+    (line) => line.includes("/aidraft?") &&
+      new RegExp(`[?&]fsid=${fsid}(?:&|$)`).test(line)
+  );
+  if (entry < 0) return { status: "panel-unavailable" };
+  const depth = rows[entry].search(/\S/);
+  const parts = [];
+  for (const line of rows.slice(entry + 1)) {
+    if (!line.trim() || line.search(/\S/) <= depth) break;
+    const match = line.match(/^\s*\d+ (?:text|文本) (.+)$/);
+    if (match) parts.push(match[1].trim());
+  }
+  const controls = /^(?:SVIP|复制(?:全文)?|导出(?:文稿)?|下载(?:文稿)?|立即生成|生成文稿)$/;
+  const status = /^(?:暂无文稿|暂无内容|正在生成(?:文稿)?|生成中|加载中|加载失败|文稿生成失败)[。！…\s]*$/;
+  const body = parts.filter((value) => value && !controls.test(value) && !status.test(value))
+    .join("\n\n");
+  if (!body || parts.some((value) => status.test(value))) return { status: "pending" };
+  if (body.endsWith("…") || body.endsWith("...")) return { status: "check-tail" };
+  return { status: "ready", body };
+}
+~~~
+
+提交前仍应核对播放器标题与文件 ID。短句可能是合法文稿，不能只凭字符数判缺稿。太短、句尾异常或正文有状态提示的样本，应查看播放器面板尾部再决定是否保存。
+
+## 批量表单
+
+使用 start_capture 返回的 batch_url，在「文稿批次 JSON」输入框粘贴 JSON 数组，例如 [{"fsid":"123","body":"试听内容"}]。文件 ID 使用字符串。每收齐少量课节就提交，逐项检查「已保存并核对」回执，避免控制中断时丢失尚未保存的正文。批量表单和原有单集表单共用同一清单与原子写入，拒绝覆盖不同的同名文件。正文始终在本机回环页面和本地目录之间传递。

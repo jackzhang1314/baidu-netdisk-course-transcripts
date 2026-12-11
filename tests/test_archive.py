@@ -67,6 +67,35 @@ class ArchiveTests(unittest.TestCase):
                     urlopen(req, timeout=3)
                 self.assertEqual(failure.exception.code, 400)
 
+    def test_reuse_existing_folder_and_classify_legacy(self) -> None:
+        directory = course_path(self.root, self.folder, "已有课程")
+        save_manifest(directory, self.folder, self.episodes)
+        episode = self.episodes[0]
+        (directory / episode.filename).write_text(f"# {episode.title}\n\n原来的正文\n")
+        self.assertEqual(load_manifest(self.root, self.folder, "已有课程")[0], directory)
+        self.assertEqual(archive_status(directory, episode), "unverified")
+        with self.assertRaises(ValueError):
+            course_path(self.root, self.folder, "../越界")
+        with self.assertRaises(ValueError):
+            load_manifest(self.root, "/其他课程", "已有课程")
+
+    def test_batch_keeps_success_and_reports_invalid_records(self) -> None:
+        capture = Capture(self.directory, self.episodes)
+        self.addCleanup(capture.close)
+        data = [
+            {"fsid": "7", "body": "原样保存"},
+            {"fsid": "999", "body": "课程外的文件"},
+            {"fsid": "8", "body": ""},
+        ]
+        req = Request(capture.batch_url, data=urlencode({"batch": json.dumps(data)}).encode())
+        with urlopen(req, timeout=3) as reply:
+            result = reply.read().decode()
+            self.assertIn("已保存并核对 7", result)
+            self.assertIn("未保存 999", result)
+            self.assertIn("未保存 8", result)
+        self.assertEqual(archive_status(self.directory, self.episodes[0]), "saved")
+        self.assertEqual(archive_status(self.directory, self.episodes[-1]), "missing")
+
     def test_credential_url_restricts_provider(self) -> None:
         valid = "https://openapi.baidu.com/oauth/2.0/login_success#access_token=demo.123"
         self.assertEqual(parse_credential(valid), "demo.123")

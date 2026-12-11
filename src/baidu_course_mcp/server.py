@@ -16,16 +16,16 @@ def build_server(root: Path) -> FastMCP:
     server = FastMCP("baidu-course-transcripts")
     capture: Capture | None = None
 
-    async def scan_course(folder: str) -> dict[str, Any]:
-        """Page through videos directly in one absolute Baidu Netdisk course folder."""
-        directory = course_path(root, folder)
+    async def scan_course(folder: str, archive_name: str | None = None) -> dict[str, Any]:
+        """List one absolute Baidu course folder. archive_name reuses a folder under --output."""
+        directory = course_path(root, folder, archive_name)
         episodes = episodes_for(await list_course(folder))
         save_manifest(directory, folder, episodes)
-        return course_status(folder)
+        return course_status(folder, archive_name)
 
-    def course_status(folder: str) -> dict[str, Any]:
-        """Read the local manifest and report saved, missing or conflicting Markdown."""
-        directory, episodes = load_manifest(root, folder)
+    def course_status(folder: str, archive_name: str | None = None) -> dict[str, Any]:
+        """Report saved, missing, unverified legacy, or conflicting Markdown per episode."""
+        directory, episodes = load_manifest(root, folder, archive_name)
         rows = [
             {
                 "fsid": e.fsid,
@@ -42,13 +42,13 @@ def build_server(root: Path) -> FastMCP:
             "episodes": rows,
         }
 
-    def start_capture(folder: str) -> dict[str, str]:
-        """Start a local form for saving text from the visible player to the course folder."""
+    def start_capture(folder: str, archive_name: str | None = None) -> dict[str, str]:
+        """Start local single and batch forms for text from the visible player."""
         nonlocal capture
-        directory, episodes = load_manifest(root, folder)
+        directory, episodes = load_manifest(root, folder, archive_name)
         stop_capture()
         capture = Capture(directory, episodes)
-        return {"url": capture.url, "directory": str(directory)}
+        return {"url": capture.url, "batch_url": capture.batch_url, "directory": str(directory)}
 
     def stop_capture() -> str:
         """Close the temporary local capture form."""

@@ -22,8 +22,13 @@ def safe_name(value: str) -> str:
     return value[:65] or "未命名"
 
 
-def course_path(root: Path, folder: str) -> Path:
-    parts = [safe_name(part) for part in folder.strip("/").split("/")]
+def course_path(root: Path, folder: str, archive_name: str | None = None) -> Path:
+    if archive_name is not None:
+        if safe_name(archive_name) != archive_name:
+            raise ValueError("归档目录名须为一个有效的本地目录名。")
+        parts = [archive_name]
+    else:
+        parts = [safe_name(part) for part in folder.strip("/").split("/")]
     result = root.joinpath(*parts)
     if not result.resolve().is_relative_to(root):
         raise ValueError("归档目录不在指定的本地输出目录内。")
@@ -38,7 +43,7 @@ def episode_order(episode: Episode) -> tuple[int, str]:
 def episodes_for(rows: list[dict[str, Any]]) -> list[Episode]:
     episodes: list[Episode] = []
     filenames: set[str] = set()
-    for row in rows:
+    for row in sorted(rows, key=lambda item: (Path(str(item["filename"])).stem, str(item["fsid"]))):
         fsid = str(row["fsid"])
         if not fsid.isdecimal():
             raise ValueError("网盘文件 ID 无效。")
@@ -87,8 +92,10 @@ def save_manifest(directory: Path, folder: str, episodes: list[Episode]) -> None
     atomic_write(path, json.dumps(document, ensure_ascii=False, indent=2) + "\n", replace=True)
 
 
-def load_manifest(root: Path, folder: str) -> tuple[Path, list[Episode]]:
-    directory = course_path(root, folder)
+def load_manifest(
+    root: Path, folder: str, archive_name: str | None = None
+) -> tuple[Path, list[Episode]]:
+    directory = course_path(root, folder, archive_name)
     path = directory / "课程清单.json"
     if not path.is_file():
         raise ValueError("请先运行 scan_course 创建课程清单。")
@@ -120,7 +127,12 @@ def archive_status(directory: Path, episode: Episode) -> str:
         return "conflict"
     current = path.read_text(encoding="utf-8")
     prefix = header(episode)
-    return "saved" if current.startswith(prefix) and current[len(prefix) :].strip() else "conflict"
+    if current.startswith(prefix) and current[len(prefix) :].strip():
+        return "saved"
+    legacy_heading = prefix.split("\n", 1)[0] + "\n\n"
+    if current.startswith(legacy_heading) and current[len(legacy_heading) :].strip():
+        return "unverified"
+    return "conflict"
 
 
 def save_transcript(directory: Path, episode: Episode, raw: str) -> dict[str, Any]:

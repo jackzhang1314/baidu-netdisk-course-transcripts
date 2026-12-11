@@ -24,7 +24,9 @@
 
     skill_dir="${CODEX_HOME:-$HOME/.codex}/skills/baidu-netdisk-course-transcripts"
     mkdir -p "$skill_dir"
+    mkdir -p "$skill_dir/references"
     cp -n SKILL.md "$skill_dir/SKILL.md"
+    cp -n references/computer-use.md "$skill_dir/references/computer-use.md"
 
 如果当前聊天里没有出现新 MCP，可以重新启动 Codex 后开启新聊天。
 
@@ -40,7 +42,7 @@
 
 > 用 $baidu-netdisk-course-transcripts 归档我百度网盘的 /课程/某套课。先试三集，验证后跑完整套，每集保存一个 Markdown。
 
-每门课有一份课程清单 JSON，各集 Markdown 保留课节编号和标题。目录沿用网盘层级。保存后可查询已保存、缺稿和本地文件冲突的课节。
+每门课有一份课程清单 JSON，各集 Markdown 保留课节编号和标题。目录沿用网盘层级。使用 archive_name 可把文稿续写到已有的本地课程文件夹。批量表单可一次提交少量课节，每集有独立保存回执。归档状态会区分已保存、缺稿、待核对的旧格式和文件冲突。
 
 ## 测试
 
