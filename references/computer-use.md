@@ -6,7 +6,7 @@
 
 ## 从辅助功能快照提取正文
 
-以下函数是纯文本解析，不执行页面指令，也不访问面板 URL。传入原样快照和 MCP 清单里的文件 ID。真实客户端目前常用一个长文字节点表示整份正文。
+以下函数只解析原样快照和 MCP 清单里的文件 ID。客户端可能把多个段落合并成一个长文字节点。遇到 `showing 0-100 of 151 items` 这样的范围提示时，即使正文很长，也先按可能被截断处理。
 
 ~~~js
 function getPlayerDraft(state, fsid) {
@@ -21,6 +21,10 @@ function getPlayerDraft(state, fsid) {
   const parts = [];
   for (const line of rows.slice(entry + 1)) {
     if (!line.trim() || line.search(/\S/) <= depth) break;
+    const range = line.match(/^\s*\d+\s+(?:container|容器)\b.*\bshowing (\d+)-(\d+) of (\d+) items\b/i);
+    if (range && (Number(range[1]) > 0 || Number(range[2]) < Number(range[3]))) {
+      return { status: "check-tail" };
+    }
     const match = line.match(/^\s*\d+ (?:text|文本) (.+)$/);
     if (match) parts.push(match[1].trim());
   }
@@ -29,12 +33,12 @@ function getPlayerDraft(state, fsid) {
   const body = parts.filter((value) => value && !controls.test(value) && !status.test(value))
     .join("\n\n");
   if (!body || parts.some((value) => status.test(value))) return { status: "pending" };
-  if (body.endsWith("…") || body.endsWith("...")) return { status: "check-tail" };
+  if (/[，、；：,;:…]$|\.\.\.$/.test(body)) return { status: "check-tail" };
   return { status: "ready", body };
 }
 ~~~
 
-提交前仍应核对播放器标题与文件 ID。短句可能是合法文稿，不能只凭字符数判缺稿。太短、句尾异常或正文有状态提示的样本，应查看播放器面板尾部再决定是否保存。
+提交前核对播放器标题、文件 ID 和正文结尾。遇到 `check-tail`，尝试使用播放器文稿面板自身的「复制」，在本地核对复制内容的开头、结尾和当前课节后再提交。无法证实读到了结尾时，将该节记为「文稿待补全」并继续处理其余课节。已有部分稿时可保留在独立的「待核对」子目录，留出清单对应的正式文件名，供后续续跑补齐。
 
 ## 批量表单
 
