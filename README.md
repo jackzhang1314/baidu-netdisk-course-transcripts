@@ -1,6 +1,33 @@
 # 百度网盘课程文稿归档
 
-把百度网盘课程视频里的现成逐字稿逐集保存为 Markdown。百度官方 MCP 提供视频清单和独立文档读取，Codex 的 Computer Use 从已登录的 Mac 网盘播放器读取「文稿」，本地 MCP 负责按目录保存、校验和续跑。
+把百度网盘课程视频里已有的文稿保存到电脑上。每集一个 Markdown 文件，按课程分目录，保留原文和课节编号。已有文稿会跳过，缺稿会标出来。不会下载视频或重新转写。
+
+## 第一次怎么说
+
+安装后，在 Codex 中选择「百度网盘课程文稿」，把提示里的《填入课程名》换成自己的课名。也可以直接发下面这句话。
+
+> 用 $baidu-netdisk-course-transcripts 帮我把百度网盘里《摄影基础》的文稿全部保存下来。
+
+不知道完整课名时，可以发网盘文件夹路径或目录截图。不用找文件 ID，也不用先数有多少集。课名重复时，助手会列出能区分的老师、年份或目录供你选择。
+
+| 想做什么 | 可以这样说 |
+| --- | --- |
+| 先看效果 | 只试《摄影基础》前 2 集，存好就停。 |
+| 一次处理多门 | 把《摄影基础》和《后期入门》都提取出来，分开保存。 |
+| 中断后继续 | 继续上次的《摄影基础》，已经保存的跳过。 |
+| 只看进度 | 《摄影基础》还缺哪几集？只查进度。 |
+
+## 你会收到什么
+
+开始时，助手会说明准备处理哪些课节。需要读取播放器时，请保持 Mac 百度网盘客户端登录。任务较长时，助手会简报进度，个别课节没有文稿时继续处理其余课节。
+
+结束时可以直接打开文稿和课节进度。下面是部分完成时的示例，实际回复会附上对应的本地链接。
+
+> 《摄影基础》已保存 18/20 集，本次新增 10 份，原有 8 份已保留。
+>
+> 第 6、13 集重开后仍未显示文稿。可以说“只复查《摄影基础》第 6、13 集”。
+
+如果只试前 2 集，结果会按这 2 集汇报。已保存但建议抽查的课节会单独说明，原稿保留。
 
 ## 准备
 
@@ -24,12 +51,13 @@
 
     skill_dir="${CODEX_HOME:-$HOME/.codex}/skills/baidu-netdisk-course-transcripts"
     mkdir -p "$skill_dir"
-    mkdir -p "$skill_dir/references"
+    mkdir -p "$skill_dir/references" "$skill_dir/agents"
     cp -n SKILL.md "$skill_dir/SKILL.md"
+    cp -n agents/openai.yaml "$skill_dir/agents/openai.yaml"
     cp -n references/computer-use.md "$skill_dir/references/computer-use.md"
     cp -n references/player-step.js "$skill_dir/references/player-step.js"
 
-升级已有安装时，先比对并保留自定义修改，再同步上面三个文件。运行 uv sync --locked，重新加载 MCP 和 Skill。工具列表同时出现 capture_queue 和 audit_course 后即可使用新版。
+升级已有安装时，先比对并保留自定义修改，再同步上面四个文件。运行 uv sync --locked，重新加载 MCP 和 Skill。工具列表同时出现 capture_queue 和 audit_course 后即可使用新版。
 
 ## 百度账号授权
 
@@ -39,11 +67,9 @@
 
 在本机交互式终端粘贴授权后的完整网址或 Access Token。输入隐藏，凭证以 0600 权限保存。也可以让 Codex 协助完成本机设置，并在百度页面自行确认授权。客户端登录和 MCP 授权是两个独立状态。
 
-## 使用示例
+## 课程查找和归档规则
 
-> 用 $baidu-netdisk-course-transcripts 在百度网盘搜「我的短视频课」，按原目录保存全部课节，每集一个 Markdown。
-
-> 用 $baidu-netdisk-course-transcripts 找「课程 A」和「课程 B」两个外层文件夹，只处理这两个目录下面的课程。
+百度官方 MCP 提供视频清单和独立文档读取，Codex 的 Computer Use 从已登录的 Mac 网盘播放器读取「文稿」，本地 MCP 负责按目录保存、校验和续跑。
 
 可以直接给一个或多个目录名。找到唯一匹配后，MCP 逐层盘点该目录里的视频，每个有视频的系列形成独立课程清单，沿用原层级归档。重名时会返回各候选路径供核对。
 
