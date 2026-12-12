@@ -42,11 +42,15 @@ def episode_order(episode: Episode) -> tuple[int, str]:
 
 def episodes_for(rows: list[dict[str, Any]]) -> list[Episode]:
     episodes: list[Episode] = []
-    filenames: set[str] = set()
+    filenames: set[str] = {"百度网盘课节进度.md"}
+    ids: set[str] = set()
     for row in sorted(rows, key=lambda item: (Path(str(item["filename"])).stem, str(item["fsid"]))):
         fsid = str(row["fsid"])
         if not fsid.isdecimal():
             raise ValueError("网盘文件 ID 无效。")
+        if fsid in ids:
+            raise ValueError("课程清单存在重复的文件 ID。")
+        ids.add(fsid)
         title = Path(str(row["filename"])).stem
         stem = safe_name(title)
         filename = stem + ".md"
@@ -81,10 +85,12 @@ def save_manifest(directory: Path, folder: str, episodes: list[Episode]) -> None
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "课程清单.json"
     if path.exists():
-        old = json.loads(path.read_text(encoding="utf-8"))
-        if old["course"] != folder:
+        old_course, old_episodes = read_manifest(directory)
+        if old_course != folder:
             raise ValueError("本地目录已属于另一门课程。")
-        old_names = {row["fsid"]: row["filename"] for row in old["episodes"]}
+        old_names = {e.fsid: e.filename for e in old_episodes}
+        if old_names.keys() - {episode.fsid for episode in episodes}:
+            raise ValueError("本次扫描缺少原清单中的课节，已保留原清单。请核对网盘目录后重试。")
         for episode in episodes:
             if episode.fsid in old_names and old_names[episode.fsid] != episode.filename:
                 raise ValueError("已有课程文件的名称发生变化，请先核对清单。")
@@ -96,8 +102,19 @@ def read_manifest(directory: Path) -> tuple[str, list[Episode]]:
     path = directory / "课程清单.json"
     if not path.is_file():
         raise ValueError("请先运行 scan_course 创建课程清单。")
-    data = json.loads(path.read_text(encoding="utf-8"))
-    return data["course"], [Episode(**row) for row in data["episodes"]]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        course = data["course"]
+        episodes = [Episode(**row) for row in data["episodes"]]
+        if not isinstance(course, str) or any(
+            not isinstance(e.fsid, str) or not e.fsid.isdecimal()
+            or not isinstance(e.title, str) or not isinstance(e.filename, str)
+            for e in episodes
+        ) or len({e.fsid for e in episodes}) != len(episodes):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise ValueError(f"课程清单格式异常，请核对 {directory.name} 的清单。") from None
+    return course, episodes
 
 
 def load_manifest(

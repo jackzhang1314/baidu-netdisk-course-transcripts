@@ -2,11 +2,12 @@
 
 import fcntl
 import re
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
-from .archive import Episode, archive_status, atomic_write, read_manifest
+from .archive import Episode, archive_path, archive_status, atomic_write, read_manifest
 
 COURSE_REPORT = "百度网盘课节进度.md"
 PROJECT_REPORT = "百度网盘归档总览.md"
@@ -26,6 +27,47 @@ def episode_status(directory: Path, episode: Episode) -> str:
         return "conflict"
 
 
+@dataclass
+class CourseSnapshot:
+    """Cache only verified, unchanged files for the lifetime of a local capture."""
+    directory: Path
+    statuses: list[tuple[Episode, str]] = field(default_factory=list)
+    _verified: dict[Episode, tuple[int, ...]] = field(default_factory=dict)
+
+    def inspect(self, episodes: list[Episode]) -> None:
+        self.statuses = [(e, self._status(e)) for e in episodes]
+
+    def _status(self, episode: Episode) -> str:
+        try:
+            info = archive_path(self.directory, episode).stat()
+        except FileNotFoundError:
+            self._verified.pop(episode, None)
+            return "missing"
+        except (OSError, ValueError):
+            return "conflict"
+        stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        if self._verified.get(episode) == stamp:
+            return "saved"
+        status = episode_status(self.directory, episode)
+        if status == "saved":
+            self._verified[episode] = stamp
+        else:
+            self._verified.pop(episode, None)
+        return status
+
+    @property
+    def saved(self) -> int:
+        return sum(status == "saved" for _, status in self.statuses)
+
+    @property
+    def pending(self) -> list[Episode]:
+        return [e for e, status in self.statuses if status == "missing"]
+
+    @property
+    def review(self) -> int:
+        return len(self.statuses) - self.saved - len(self.pending)
+
+
 def write_report(path: Path, lines: list[str]) -> None:
     if path.is_symlink():
         raise ValueError("进度文档是符号链接。")
@@ -36,10 +78,11 @@ def write_report(path: Path, lines: list[str]) -> None:
     atomic_write(path, "\n".join([MARKER, *lines]) + "\n", replace=True)
 
 
-def write_course_report(directory: Path, episodes: list[Episode]) -> None:
-    statuses = [(episode, episode_status(directory, episode)) for episode in episodes]
+def write_course_report(snapshot: CourseSnapshot) -> None:
+    directory, statuses = snapshot.directory, snapshot.statuses
     total = len(statuses)
     remaining = [(episode, status) for episode, status in statuses if status != "saved"]
+    remaining.sort(key=lambda row: row[1] != "missing")
     saved = total - len(remaining)
     next_title = (
         f"下一项为 **{label(remaining[0][0].title)}**（{LABELS[remaining[0][1]]}）。"
@@ -93,7 +136,10 @@ def write_overview(root: Path) -> Path:
     return target
 
 
-def refresh_progress(root: Path, courses: list[tuple[Path, list[Episode]]] | None = None) -> Path:
+def refresh_progress(
+    root: Path, courses: list[tuple[Path, list[Episode]]] | None = None,
+    *, snapshot: CourseSnapshot | None = None,
+) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     with (root / ".baidu-progress.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -105,5 +151,7 @@ def refresh_progress(root: Path, courses: list[tuple[Path, list[Episode]]] | Non
                 _, episodes = read_manifest(path.parent)
                 courses.append((path.parent, episodes))
         for directory, episodes in courses:
-            write_course_report(directory, episodes)
+            current = snapshot if snapshot and snapshot.directory == directory else CourseSnapshot(directory)
+            current.inspect(episodes)
+            write_course_report(current)
         return write_overview(root)

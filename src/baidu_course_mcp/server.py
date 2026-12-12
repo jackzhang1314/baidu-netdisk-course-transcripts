@@ -38,6 +38,24 @@ def build_server(root: Path) -> FastMCP:
         async with batch_lock:
             return await prepare_batch(root, names, within, limit, retry_unresolved)
 
+    async def resume_course_batch(
+        batch_id: str, limit: int = 8, retry_unresolved: bool = False
+    ) -> dict[str, Any]:
+        """Resume saved searches by ID. Return counts and only the changed requests."""
+        async with batch_lock:
+            old = read_batch(root, batch_id)
+            names = [item["query"] for item in old["requests"]]
+            data = await prepare_batch(root, names, old["within"], limit, retry_unresolved)
+            rows = data["requests"]
+            return {
+                "batch_id": data["batch_id"],
+                "progress": data["progress"],
+                "total": len(rows),
+                "pending": sum(row["status"] == "pending" for row in rows),
+                "resolved": sum(row["status"] == "resolved" for row in rows),
+                "changed": [row for row, previous in zip(rows, old["requests"]) if row != previous],
+            }
+
     async def choose_course_batch_folder(batch_id: str, name: str, folder: str) -> dict[str, Any]:
         """Remember a verified path from an ambiguous course's known candidates."""
         async with batch_lock:
@@ -69,17 +87,22 @@ def build_server(root: Path) -> FastMCP:
         """Recursively inventory the selected folder and preserve original course hierarchy."""
         folder = absolute_folder(folder)
         courses = await walk_courses(folder)
+        outer = course_path(root, folder)
+        tree_file = outer / "课程树.json"
+        if tree_file.exists():
+            previous = json.loads(tree_file.read_text(encoding="utf-8"))
+            if previous["folder"] != folder or set(previous["courses"]) - courses.keys():
+                raise ValueError("扫描结果与原课程树不符，已保留原索引。请核对缺失目录后重试。")
         reports = []
         for path, rows in courses.items():
             directory = course_path(root, path)
             episodes = episodes_for(rows)
             save_manifest(directory, path, episodes)
             reports.append((directory, episodes))
-        outer = course_path(root, folder)
         outer.mkdir(parents=True, exist_ok=True)
         index = {"folder": folder, "courses": sorted(courses)}
         atomic_write(
-            outer / "课程树.json",
+            tree_file,
             json.dumps(index, ensure_ascii=False, indent=2) + "\n",
             replace=True,
         )
@@ -124,8 +147,12 @@ def build_server(root: Path) -> FastMCP:
         refresh_progress(root, [(directory, episodes)])
         return course_status(folder, archive_name)
 
-    def course_status(folder: str, archive_name: str | None = None) -> dict[str, Any]:
-        """Report saved, missing, unverified legacy, or conflicting Markdown per episode."""
+    def course_status(
+        folder: str, archive_name: str | None = None, pending_limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Report all episodes, or only the first pending_limit missing episodes with counts."""
+        if pending_limit is not None and not 1 <= pending_limit <= 100:
+            raise ValueError("待保存课节数量须在 1 至 100 之间。")
         directory, episodes = load_manifest(root, folder, archive_name)
         rows = [
             {
@@ -136,27 +163,45 @@ def build_server(root: Path) -> FastMCP:
             }
             for e in episodes
         ]
+        pending = [row for row in rows if row["status"] == "missing"]
         return {
             "directory": str(directory),
             "total": len(rows),
+            "missing": len(pending),
+            "review": sum(row["status"] in ("conflict", "unverified") for row in rows),
+            "next": pending[0] if pending else None,
             "saved": sum(row["status"] == "saved" for row in rows),
             "progress": str(directory / COURSE_REPORT),
             "overview": str(root / PROJECT_REPORT),
-            "episodes": rows,
+            "episodes": rows if pending_limit is None else pending[:pending_limit],
         }
 
     def refresh_archive_progress() -> dict[str, str]:
         """Rebuild local Markdown progress from all course manifests and actual files."""
         return {"overview": str(refresh_progress(root))}
 
-    def start_capture(folder: str, archive_name: str | None = None) -> dict[str, str]:
+    def start_capture(folder: str, archive_name: str | None = None) -> dict[str, Any]:
         """Start local single and batch forms for text from the visible player."""
         nonlocal capture
         directory, episodes = load_manifest(root, folder, archive_name)
-        refresh_progress(root, [(directory, episodes)])
-        stop_capture()
-        capture = Capture(directory, episodes, root)
-        return {"url": capture.url, "batch_url": capture.batch_url, "directory": str(directory)}
+        if (capture is None or capture.snapshot.directory != directory
+                or capture.episodes != episodes or capture.course != folder):
+            stop_capture()
+            capture = Capture(directory, episodes, root)
+        status = capture.snapshot
+        warning = ""
+        try:
+            refresh_progress(root, [(directory, episodes)], snapshot=status)
+        except (ValueError, OSError):
+            status.inspect(episodes)
+            warning = "进度文档暂未更新，请核对同名文档与目录权限。"
+        pending = status.pending
+        return {
+            "url": capture.url, "batch_url": capture.batch_url, "directory": str(directory),
+            "total": len(episodes), "saved": status.saved, "missing": len(pending),
+            "review": status.review, "warning": warning,
+            "next": {"fsid": pending[0].fsid, "title": pending[0].title} if pending else None,
+        }
 
     def stop_capture() -> str:
         """Close the temporary local capture form."""
@@ -169,6 +214,7 @@ def build_server(root: Path) -> FastMCP:
     for tool in (
         find_course_folders,
         prepare_course_batch,
+        resume_course_batch,
         choose_course_batch_folder,
         course_batch_status,
         scan_course_tree,

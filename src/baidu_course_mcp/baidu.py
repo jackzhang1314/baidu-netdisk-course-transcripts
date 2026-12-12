@@ -119,13 +119,21 @@ async def page_items(
             await session.call_tool(tool, {**args, "page": str(page) if search else page})
         )
         rows = unpack_rows(result)
+        payload = result.get("data")
+        more = result.get("has_more")
+        if more is None and isinstance(payload, dict):
+            more = payload.get("has_more")
         if not rows:
+            if more in (1, "1"):
+                raise ValueError("百度返回空页但标记还有下一页，请重新扫描。")
             return list(items.values())
+        if any(not str(row.get("fsid")).isdecimal() for row in rows):
+            raise ValueError("百度返回了缺少有效文件 ID 的记录，请重新扫描。")
         batch = {str(row["fsid"]): row for row in rows}
         if not batch.keys() - items.keys():
             raise ValueError("百度返回了重复分页，文件清单可能不完整。")
         items.update(batch)
-        if search and result.get("has_more") in (0, "0", False):
+        if more in (0, "0", False):
             return list(items.values())
     raise ValueError("分页超过本次调用上限，请指定更小的目录范围。")
 

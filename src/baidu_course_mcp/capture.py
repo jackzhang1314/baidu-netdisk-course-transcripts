@@ -1,25 +1,28 @@
 """A one-course loopback form for transferring Computer Use text locally."""
 
-import html
 import json
 import secrets
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Lock, Thread
 from urllib.parse import parse_qs
 
-from .archive import Episode, save_transcript
-from .progress import refresh_progress
+from .archive import Episode, read_manifest, save_transcript
+from .form import render_form
+from .progress import CourseSnapshot, refresh_progress
 
 MAX_REQUEST = 4_000_000
 MAX_BATCH = 16
 
 
-def verify_witness(body: str, witness: str) -> None:
+def verify_witness(body: str, witness: str) -> str | None:
     evidence = json.loads(witness)
     if not isinstance(evidence, dict):
         raise ValueError("核对信息必须是 JSON 对象。")
+    fsid = evidence.get("fsid")
+    if fsid is not None and (not isinstance(fsid, str) or not fsid.isdecimal()):
+        raise ValueError("核对信息中的 fsid 须为数字字符串。")
     head, anchor, truncated = (
         evidence.get("head"),
         evidence.get("anchor"),
@@ -28,11 +31,18 @@ def verify_witness(body: str, witness: str) -> None:
     if not isinstance(head, str) or not isinstance(anchor, str) or not isinstance(truncated, bool):
         raise ValueError("核对信息缺少开头、锚点或截断状态。")
     head, anchor, normalized = ("".join(text.split()) for text in (head, anchor, body))
+    if not truncated and normalized and len(normalized) < 12 and head == anchor == normalized:
+        return fsid
     if len(head) < 12 or len(anchor) < 12 or not normalized.startswith(head):
         raise ValueError("复制正文开头与当前课节不符。")
     position = normalized.rfind(anchor)
-    if position < 0 or (truncated and position + len(anchor) >= len(normalized)):
+    if position < 0:
+        raise ValueError("复制正文找不到快照末端，请核对当前课节。")
+    if not truncated and not normalized.endswith(anchor):
+        raise ValueError("文稿结尾不符，请核对是否复制了其他内容。")
+    if truncated and position + len(anchor) >= len(normalized):
         raise ValueError("未验证复制正文越过截断点。")
+    return fsid
 
 
 def decode_batch(payload: str) -> list[tuple[str, str]]:
@@ -60,100 +70,133 @@ class Capture:
         batch_route = route + "/batch"
         index = {episode.fsid: episode for episode in episodes}
 
+        snapshot = CourseSnapshot(directory)
+        snapshot.inspect(episodes)
+        lock = Lock()
+        manifest = directory / "课程清单.json"
+        original_course = read_manifest(directory)[0] if manifest.is_file() else None
+        self.course = original_course
+        self.snapshot = snapshot
+        self.episodes = episodes
+
         class Handler(BaseHTTPRequestHandler):
+            timeout = 15
+
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-            def page(self, status: HTTPStatus, message: str) -> None:
-                if self.path == batch_route:
-                    fields = """<label>文稿批次 JSON
-<textarea name="batch" required rows="12" cols="80"></textarea></label>"""
-                else:
-                    fields = """<p><label>网盘文件 ID <input name="fsid" required></label></p>
-<p><label>文稿正文 <textarea name="body" required rows="12" cols="80"></textarea></label></p>
-<p><label>文稿核对 JSON（可选） <input name="witness"></label></p>"""
-                content = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-<title>本地课程文稿保存</title><h1>本地课程文稿保存</h1>
-<pre id="result">{html.escape(message)}</pre><form method="post" autocomplete="off">
-{fields}<button>保存并核对</button></form></html>""".encode("utf-8")
+            def page(self, status: HTTPStatus, message: str, values: dict[str, str]) -> None:
+                batch = self.path == batch_route
+                content = render_form(
+                    snapshot, batch, message, values, route if batch else batch_route
+                )
                 self.send_response(status)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(content)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header(
-                    "Content-Security-Policy", "default-src 'none'; form-action 'self'"
+                    "Content-Security-Policy",
+                    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
                 )
                 self.end_headers()
                 self.wfile.write(content)
 
             def do_GET(self) -> None:
-                if self.path in (route, batch_route):
-                    self.page(HTTPStatus.OK, "等待保存")
-                else:
+                if self.path not in (route, batch_route):
                     self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                with lock:
+                    snapshot.inspect(episodes)
+                    self.page(HTTPStatus.OK, "等待保存", {})
 
             def do_POST(self) -> None:
                 if self.path not in (route, batch_route):
                     self.send_error(HTTPStatus.NOT_FOUND)
                     return
+                fields: dict[str, str] = {}
                 try:
                     size = int(self.headers.get("Content-Length", "0"))
                     if not 0 < size <= MAX_REQUEST:
-                        raise ValueError("请求大小无效。")
-                    fields = parse_qs(self.rfile.read(size).decode("utf-8"), max_num_fields=4)
-                    if self.path == batch_route:
-                        self.save_batch(fields["batch"][0])
-                        return
-                    fsid = fields["fsid"][0]
-                    if fsid not in index:
-                        raise ValueError("文件 ID 不在本课程清单中。")
-                    body = fields["body"][0]
-                    if "witness" in fields:
-                        verify_witness(body, fields["witness"][0])
-                    self.page(HTTPStatus.OK, self.save_episode(index[fsid], body))
+                        raise ValueError("请求大小无效，请拆分批次后重试。")
+                    raw = self.rfile.read(size)
+                    if len(raw) != size:
+                        raise ValueError("提交中断，请重新粘贴完整文稿。")
+                    parsed = parse_qs(raw.decode(), max_num_fields=4, errors="strict")
+                    fields = {name: values[0] for name, values in parsed.items()}
+                    with lock:
+                        if original_course is not None and read_manifest(directory) != (
+                            original_course,
+                            episodes,
+                        ):
+                            raise ValueError("课程清单已变化，请重新打开保存页核对课节。")
+                        if self.path == batch_route:
+                            self.save_batch(fields["batch"])
+                            return
+                        fsid = fields.get("fsid", "").strip()
+                        body = fields["body"]
+                        if fields.get("witness", "").strip():
+                            player_id = verify_witness(body, fields["witness"])
+                            if player_id and fsid and fsid != player_id:
+                                raise ValueError("核对信息与填写的文件 ID 不一致。")
+                            fsid = player_id or fsid
+                        if fsid not in index:
+                            raise ValueError("文件 ID 不在本课程清单中，请核对播放器。")
+                        message = self.save_episode(index[fsid], body)
+                        self.page(HTTPStatus.OK, message + self.update_progress(), {})
                 except KeyError:
-                    self.page(HTTPStatus.BAD_REQUEST, "缺少网盘文件 ID 或文稿正文。")
+                    self.page(HTTPStatus.BAD_REQUEST, "缺少网盘文件 ID 或文稿正文。", fields)
+                except json.JSONDecodeError:
+                    self.page(HTTPStatus.BAD_REQUEST, "JSON 格式有误，请检查引号和逗号。", fields)
                 except ValueError as error:
-                    self.page(HTTPStatus.BAD_REQUEST, str(error))
+                    self.page(HTTPStatus.BAD_REQUEST, str(error), fields)
                 except OSError:
-                    self.page(HTTPStatus.INTERNAL_SERVER_ERROR, "本地文件保存失败。")
+                    self.page(
+                        HTTPStatus.INTERNAL_SERVER_ERROR, "本地文件保存失败，请检查目录。", fields
+                    )
 
             def save_batch(self, payload: str) -> None:
-                try:
-                    records = decode_batch(payload)
-                except json.JSONDecodeError:
-                    raise ValueError("批量输入不是有效的 JSON。") from None
+                records = decode_batch(payload)
                 messages = []
+                failed = []
                 for fsid, body in records:
-                    episode = index.get(fsid)
-                    if episode is None:
-                        messages.append(f"未保存 {fsid}，文件 ID 不在本课程清单")
-                        continue
                     try:
-                        message = self.save_episode(episode, body)
-                    except ValueError as error:
-                        messages.append(f"未保存 {fsid}，{error}")
-                    except (OSError, UnicodeError):
-                        messages.append(f"未保存 {fsid}，本地文件保存失败")
+                        if fsid not in index:
+                            raise ValueError("文件 ID 不在本课程清单")
+                        receipt = self.save_episode(index[fsid], body)
+                    except (OSError, ValueError) as error:
+                        reason = str(error) if isinstance(error, ValueError) else "本地文件保存失败"
+                        messages.append(f"未保存 {fsid}，{reason}")
+                        failed.append({"fsid": fsid, "body": body})
                     else:
-                        messages.append(message)
-                self.page(HTTPStatus.OK, "\n".join(messages))
+                        messages.append(receipt)
+                if len(failed) < len(records):
+                    messages[-1] += self.update_progress()
+                values = {}
+                if failed:
+                    messages.append("输入框仅保留未保存项，请修正后重试。")
+                    values["batch"] = json.dumps(failed, ensure_ascii=False)
+                self.page(HTTPStatus.OK, "\n".join(messages), values)
 
             def save_episode(self, episode: Episode, body: str) -> str:
                 saved = save_transcript(directory, episode, body)
-                receipt = f"已保存并核对 {episode.fsid}，{saved['characters']} 字符"
-                if root is not None:
+                return f"已保存并核对 {episode.fsid}，{saved['characters']} 字符"
+
+            def update_progress(self) -> str:
+                if root is None:
+                    snapshot.inspect(episodes)
+                else:
                     try:
-                        refresh_progress(root, [(directory, episodes)])
+                        refresh_progress(root, [(directory, episodes)], snapshot=snapshot)
                     except (OSError, ValueError):
-                        return receipt + "。进度文档暂未更新，可按本地清单重建。"
-                return receipt
+                        snapshot.inspect(episodes)
+                        return "。进度文档暂未更新，可用 refresh_archive_progress 重建。"
+                return ""
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}{route}"
         self.batch_url = self.url + "/batch"
-        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
         self.thread.start()
 
     def close(self) -> None:

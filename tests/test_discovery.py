@@ -4,14 +4,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from urllib.parse import quote
 
 from mcp import ClientSession
 from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import CallToolResult
 
-from baidu_course_mcp.baidu import folder_candidates, search_folders, walk_courses
+from baidu_course_mcp.baidu import folder_candidates, page_items, search_folders, walk_courses
 from baidu_course_mcp.server import build_server
 
 
@@ -150,3 +150,31 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["batch_id"], batch_id)
                 self.assertTrue(all(row["status"] == "resolved" for row in result["requests"]))
                 self.assertEqual(calls, names + [names[2]])
+
+    async def test_explicit_pagination_and_inconsistent_empty_page(self) -> None:
+        session = AsyncMock(spec=ClientSession)
+        rows = [entry("/课程/视频.mp4", "8", 1)]
+        session.call_tool.return_value = CallToolResult(
+            content=[], structuredContent={"errno": 0, "data": {"list": rows, "has_more": "0"}}
+        )
+        self.assertEqual(await page_items(session, "file_list", {"dir": "/课程"}), rows)
+        session.call_tool.assert_awaited_once()
+        session.call_tool.return_value = CallToolResult(
+            content=[], structuredContent={"errno": 0, "data": {"list": [], "has_more": 1}}
+        )
+        with self.assertRaisesRegex(ValueError, "空页"):
+            await page_items(session, "file_list", {"dir": "/课程"})
+
+    async def test_partial_rescan_keeps_previous_tree(self) -> None:
+        tree = {"/课程/系列": [entry("/课程/系列/开头.mp4", "1", 1)]}
+        with TemporaryDirectory() as output:
+            root = Path(output).resolve()
+            async with create_connected_server_and_client_session(build_server(root)) as client:
+                with patch("baidu_course_mcp.server.walk_courses", side_effect=[tree, {}]):
+                    scan = await client.call_tool("scan_course_tree", {"folder": "/课程"})
+                    self.assertFalse(scan.isError)
+                    index = root / "课程/课程树.json"
+                    original = index.read_bytes()
+                    retry = await client.call_tool("scan_course_tree", {"folder": "/课程"})
+                    self.assertTrue(retry.isError)
+                    self.assertEqual(index.read_bytes(), original)

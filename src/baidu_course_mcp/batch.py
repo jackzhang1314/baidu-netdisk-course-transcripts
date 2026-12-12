@@ -17,6 +17,9 @@ BATCH_STATUS = {
 }
 
 
+SEARCH_WORKERS = 3
+
+
 def batch_file(root: Path, batch_id: str) -> Path:
     if not re.fullmatch("[0-9a-f]{24}", batch_id):
         raise ValueError("批次编号无效。")
@@ -89,20 +92,33 @@ async def prepare_batch(
     requests = data["requests"]
     todo = [entry for entry in requests if entry["status"] == "pending"]
     if retry_unresolved:
-        todo.extend(entry for entry in requests if entry["status"] in ("search_error", "missing", "ambiguous"))
+        unresolved = [
+            entry for entry in requests if entry["status"] in ("search_error", "missing", "ambiguous")
+        ]
+        todo.extend(sorted(unresolved, key=lambda entry: entry.get("attempts", 0)))
     path.parent.mkdir(parents=True, exist_ok=True)
     write_batch(path, data)
-    try:
-        async with asyncio.timeout(40):
-            for entry in todo[:limit]:
-                try:
-                    async with asyncio.timeout(10):
-                        result, = await search_folders([entry["query"]], within)
-                except (ValueError, TimeoutError):
+    remaining = iter(todo[:limit])
+
+    async def worker() -> None:
+        for entry in remaining:
+            try:
+                async with asyncio.timeout(10):
+                    result, = await search_folders([entry["query"]], within)
+            except (ValueError, TimeoutError, OSError):
+                # Keep previously verified candidates available through a transient failure.
+                if entry["status"] != "ambiguous":
                     entry.update(status="search_error", path=None, candidates=[])
-                else:
-                    entry.update(result)
-                write_batch(path, data)
+            else:
+                entry.update(result)
+            entry["attempts"] = entry.get("attempts", 0) + 1
+            # No await between mutation and atomic checkpoint. Keep request order on disk.
+            write_batch(path, data)
+
+    try:
+        async with asyncio.timeout(40), asyncio.TaskGroup() as group:
+            for _ in range(min(SEARCH_WORKERS, limit, len(todo))):
+                group.create_task(worker())
     except TimeoutError:
         # The next call resumes at the last name that was written.
         pass
