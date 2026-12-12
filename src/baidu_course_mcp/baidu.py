@@ -131,6 +131,12 @@ async def page_items(
         if any(not str(row.get("fsid")).isdecimal() for row in rows):
             raise ValueError("百度返回了缺少有效文件 ID 的记录，请重新扫描。")
         batch = {str(row["fsid"]): row for row in rows}
+        if len(batch) != len(rows) or any(
+            items[key].get(field) != batch[key].get(field)
+            for key in items.keys() & batch.keys()
+            for field in ("filename", "path", "md5", "category")
+        ):
+            raise ValueError("分页期间网盘记录发生冲突，请重新核对。")
         if not batch.keys() - items.keys():
             raise ValueError("百度返回了重复分页，文件清单可能不完整。")
         items.update(batch)
@@ -226,3 +232,13 @@ async def walk_courses(folder: str) -> dict[str, list[dict[str, Any]]]:
             if videos:
                 found[path] = videos
     return found
+
+
+async def inventory(folder: str) -> list[dict[str, Any]]:
+    """Read a single course once, retaining only fields needed for reconciliation."""
+    folder = absolute_folder(folder)
+    if folder == "/":
+        raise ValueError("请指定一个具体课程目录。")
+    async with upstream(timeout=45) as session:
+        rows = await page_items(session, "file_list", {"dir": folder})
+    return [row for row in rows if str(row.get("category")) in ("1", "4")]

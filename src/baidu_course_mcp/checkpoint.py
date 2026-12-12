@@ -71,12 +71,14 @@ def journal(directory: Path) -> Iterator[dict[str, Attempt]]:
         atomic_write(directory / FILE, json.dumps(data, ensure_ascii=False) + "\n", replace=True)
 
 
-def observe(attempt: Attempt, reason: str, now: float) -> None:
+def observe(attempt: Attempt, reason: str, now: float, observed_ms: int = 0) -> None:
     """Consume a bounded observation budget. No sleep, even when the UI has stalled."""
     if reason not in REASONS:
         raise ValueError("未知的文稿状态。")
     if not attempt.checks:
-        attempt.since = now
+        # Credit a repeated local observation only within this retry phase.
+        prior = min(5000, max(0, observed_ms)) if type(observed_ms) is int else 0
+        attempt.since = now - prior / 1000
     attempt.checks += 1
     attempt.reason = reason
     attempt.action = "wait"

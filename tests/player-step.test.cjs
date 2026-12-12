@@ -44,12 +44,24 @@ test("skips recommendation, uses only exact folder",async()=>{
   assert.equal((await observePlayer(wrong,job,q)).action,"locate_folder");
   assert.deepEqual(wrong.clicks,[]);
 });
-test("handles delayed switch, blank and stable body within nine calls",async()=>{
-  const app=fake(view("第一讲"),view("第一讲",entries),view("第一讲",entries),view("第二讲"),ready,ready);
-  const observation=await observePlayer(app,job,q);
+test("a delayed switch defers the draft click before exhausting the control budget",async()=>{
+  const app=fake(view("第一讲"),view("第一讲",entries),view("第一讲",entries),view("第二讲"),view("第二讲"),ready,ready);
+  const first=await observePlayer(app,job,q,true);
+  assert.equal(first.event.body,undefined);
+  assert.equal(first.calls,6);
+  assert.deepEqual(app.clicks,[[7,1],[11,1]]);
+  const second=await observePlayer(app,job,{...q,action:"wait"},true);
+  assert.equal(second.event.body,"完整稿。");
+  assert.equal(second.event.panel,"22");
   assert.deepEqual(app.clicks,[[7,1],[11,1],[9,1]]);
-  assert.equal(observation.event.body,"完整稿。");
-  assert.equal(observation.event.panel,"22");
+});
+test("a seventh call cannot substitute for two stable reads",async()=>{
+  const app=fake(view("第一讲"),view("第一讲",entries),view("第二讲"),ready);
+  const obs=await observePlayer(app,job,q,true);
+  assert.equal(obs.calls,7);
+  assert.equal(obs.event.body,undefined);
+  const time=ready.replace("  7 文本 视频","  5 文本 00:00:01\n  6 text 00:32:40 x\n  7 文本 视频");
+  assert.equal((await observePlayer(fake(time,time),job,q,true)).event.duration_s,1960);
 });
 test("keeps changing text out of archive and refreshes stale panel only once",async()=>{
   const changed=await observePlayer(fake(ready,view("第二讲",panel("22","变了。"))),job,q);
@@ -101,7 +113,7 @@ test("delayed entry then blank uses three short steps and a single submission",a
     async fill(v){events.push(JSON.parse(v))},async click(){},
     async innerText(){return JSON.stringify({receipt:{seq:q.seq,fsid:e.fsid},saved:1,next:null,action:"stop"})}
   }}}};
-  const step=helpers.playerRunner(app,tab,{...job,...q});
+  const step=helpers.playerRunner(app,tab,{...job,...q},false);
   for(const state of ["no_entry","blank"]){
     const result=await step();
     assert.equal(result.action,"recheck");
@@ -124,7 +136,7 @@ test("a persistent missing entry reaches the server and window failures stay bou
     async fill(v){sent=JSON.parse(v)},async click(){},
     async innerText(){return JSON.stringify({...q,action:"wait",receipt:{seq:q.seq,fsid:e.fsid}})}
   }}}};
-  const step=helpers.playerRunner(app,tab,{...job,...q});
+  const step=helpers.playerRunner(app,tab,{...job,...q},false);
   assert.equal((await step()).action,"recheck");
   assert.equal((await step()).action,"wait");
   assert.equal(sent.state,"no_entry");
@@ -135,4 +147,25 @@ test("a persistent missing entry reaches the server and window failures stay bou
   const missing=helpers.playerRunner(fake(wrong,wrong,wrong),tab,{...job,...q});
   for(const action of ["locate_folder","locate_folder","resume"])
     assert.equal((await missing()).action,action);
+});
+test("credits repeated blanks but never reuses a duration after a title change",async()=>{
+  const clock="  15 文本 00:01:00\n  16 text 00:06:18 x";
+  const blank=view("第二讲",clock+"\n"+panel("22","加载中"));
+  const previous=view("第一讲",clock.replace("00:06:18","00:53:20")+"\n"+entries);
+  const app=fake(previous,blank,blank,ready,ready);
+  const got=[];
+  const tab={async url(){return job.player_url},playwright:{getByRole(){return {
+    async fill(v){got.push(JSON.parse(v))},async click(){},
+    async innerText(){return JSON.stringify({...q,action:"wait",receipt:{seq:q.seq,fsid:e.fsid}})}
+  }}}};
+  const step=helpers.playerRunner(app,tab,{...job,...q},false);
+  assert.equal((await step()).action,"recheck");
+  await step();
+  assert.equal(got[0].duration_s,378);
+  assert.equal(got[0].observed_ms,undefined);
+  const again=helpers.playerRunner(fake(folder,blank,blank,blank),tab,{...job,...q},false);
+  assert.equal((await again()).action,"recheck");
+  await again();
+  assert.equal(got[1].state,"blank");
+  assert.ok(got[1].observed_ms>=0 && got[1].observed_ms<=5000);
 });

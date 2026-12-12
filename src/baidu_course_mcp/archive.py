@@ -15,6 +15,7 @@ class Episode:
     fsid: str
     title: str
     filename: str
+    md5: str = ""
 
 
 def safe_name(value: str) -> str:
@@ -61,7 +62,13 @@ def episodes_for(rows: list[dict[str, Any]]) -> list[Episode]:
         if key in filenames:
             raise ValueError("存在无法区分的同名文稿，请分开处理。")
         filenames.add(key)
-        episodes.append(Episode(fsid, title, filename))
+        version = row.get("md5")
+        md5 = (
+            version
+            if isinstance(version, str) and re.fullmatch(r"[A-Za-z0-9]{32}", version)
+            else ""
+        )
+        episodes.append(Episode(fsid, title, filename, md5))
     return sorted(episodes, key=episode_order)
 
 
@@ -84,28 +91,50 @@ def atomic_write(path: Path, body: str, replace: bool = False) -> None:
 def save_manifest(directory: Path, folder: str, episodes: list[Episode]) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / "课程清单.json"
+    if path.is_symlink():
+        raise ValueError("课程清单路径异常。")
     if path.exists():
         old_course, old_episodes = read_manifest(directory)
         if old_course != folder:
             raise ValueError("本地目录已属于另一门课程。")
-        old_names = {e.fsid: e.filename for e in old_episodes}
+        old_names = {e.fsid: e for e in old_episodes}
         if old_names.keys() - {episode.fsid for episode in episodes}:
             raise ValueError("本次扫描缺少原清单中的课节，已保留原清单。请核对网盘目录后重试。")
         for episode in episodes:
-            if episode.fsid in old_names and old_names[episode.fsid] != episode.filename:
+            old = old_names.get(episode.fsid)
+            if old and old.md5 and old.md5 != episode.md5:
+                raise ValueError(f"视频版本变化或无法复核（{episode.fsid}），已保留原清单及文稿。")
+            if old and (old.filename != episode.filename or old.title != episode.title):
                 raise ValueError("已有课程文件的名称发生变化，请先核对清单。")
-    document = {"course": folder, "episodes": [asdict(episode) for episode in episodes]}
+        if episodes == old_episodes:
+            return
+    # Keep the episode schema readable by earlier clients.
+    rows = []
+    versions = {}
+    for episode in episodes:
+        row = asdict(episode)
+        version = row.pop("md5")
+        if version:
+            versions[episode.fsid] = version
+        rows.append(row)
+    document = {"course": folder, "episodes": rows, "video_md5": versions}
     atomic_write(path, json.dumps(document, ensure_ascii=False, indent=2) + "\n", replace=True)
 
 
 def read_manifest(directory: Path) -> tuple[str, list[Episode]]:
     path = directory / "课程清单.json"
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         raise ValueError("请先运行 scan_course 创建课程清单。")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         course = data["course"]
-        episodes = [Episode(**row) for row in data["episodes"]]
+        versions = data.get("video_md5", {})
+        if not isinstance(versions, dict) or any(
+            not isinstance(v, str) or not re.fullmatch("[A-Za-z0-9]{32}", v)
+            for v in versions.values()
+        ):
+            raise ValueError
+        episodes = [Episode(**row, md5=versions.get(row["fsid"], "")) for row in data["episodes"]]
         if not isinstance(course, str) or any(
             not isinstance(e.fsid, str) or not e.fsid.isdecimal()
             or not isinstance(e.title, str) or not isinstance(e.filename, str)

@@ -18,13 +18,15 @@ from .archive import (
     load_manifest,
     save_manifest,
 )
-from .baidu import absolute_folder, authorize, list_course, search_folders, walk_courses
+from .baidu import absolute_folder, authorize, inventory, list_course, search_folders, walk_courses
+from .audit import audit
 from .batch import prepare_batch, read_batch, select_folder
 from .capture import Capture
 from .checkpoint import REASONS, journal
-from .preflight import probe
-from .documents import candidates, discover, capture_docs
+from .documents import candidates, capture_docs, discover
+from .preflight import hints_for, probe
 from .progress import COURSE_REPORT, PROJECT_REPORT, CourseSnapshot, refresh_progress
+from .queue import queue_status
 
 
 def build_server(root: Path) -> FastMCP:
@@ -226,12 +228,34 @@ def build_server(root: Path) -> FastMCP:
         retry_ids: list[str] | None = None,
         check_remote: bool = True,
         check_documents: bool = True,
+        sync: bool = False,
     ) -> dict[str, Any]:
-        """Reconcile disk, check up to 10 pending IDs with Baidu and resume the player queue.
-        Only retry_ids explicitly requeue deferred episodes. Call again on refill or restart.
+        """Plan 1–100 pending lessons. Set sync=True for a fresh, single-pass inventory.
+        Default is local resume with remote identity checks. Only retry_ids requeue deferred IDs.
         """
-        if not 1 <= limit <= 10:
-            raise ValueError("每轮处理 1 至 10 集。")
+        started = time.monotonic()
+        if not 1 <= limit <= 100:
+            raise ValueError("每轮处理 1 至 100 集。")
+        folder = absolute_folder(folder)
+        listing_rows = None
+        added = 0
+        if sync:
+            if not check_remote or retry_ids:
+                raise ValueError("同步需联网，暂缓重试请在同步后单独进行。")
+            directory = course_path(root, folder, archive_name)
+            listing_rows = await inventory(folder)
+            proposed = episodes_for([r for r in listing_rows if str(r["category"]) == "1"])
+            verified = hints_for(folder, proposed, listing_rows, "file_list")
+            if len(verified) != len(proposed) or any(h.mismatch for h in verified.values()):
+                raise ValueError("视频列表身份不一致，未修改原清单。")
+            before = (
+                load_manifest(root, folder, archive_name)[1]
+                if (directory / "课程清单.json").exists()
+                else []
+            )
+            save_manifest(directory, folder, proposed)
+            added = len(proposed) - len(before)
+            catalog.pop(folder, None)
         directory, episodes = load_manifest(root, folder, archive_name)
         snapshot = CourseSnapshot(directory)
         snapshot.inspect(episodes)
@@ -243,11 +267,12 @@ def build_server(root: Path) -> FastMCP:
                     items.pop(key, None)
             snapshot.inspect(episodes)
         window = snapshot.pending[:limit]
-        started = time.monotonic()
 
         async def lookup_documents() -> tuple[str, list[dict[str, Any]]]:
             if not (window and check_documents and check_remote):
                 return "skipped", []
+            if listing_rows is not None:
+                return "ok", [r for r in listing_rows if str(r["category"]) == "4"]
             try:
                 if folder not in catalog or time.monotonic() - catalog[folder][0] > 300:
                     catalog[folder] = (time.monotonic(), await discover(folder))
@@ -257,7 +282,10 @@ def build_server(root: Path) -> FastMCP:
 
         async with asyncio.TaskGroup() as group:
             listing = group.create_task(lookup_documents())
-            hints = await probe(folder, window) if check_remote and window else {}
+            if listing_rows is not None:
+                hints = hints_for(folder, window, listing_rows, "file_list")
+            else:
+                hints = await probe(folder, window) if check_remote and window else {}
         check, rows = listing.result()
         docs = candidates(folder, window, hints, rows)
         docs = [
@@ -287,6 +315,7 @@ def build_server(root: Path) -> FastMCP:
                 "pending_ids": [e.fsid for e in window if e in eligible],
                 "documents": [doc for doc in docs if doc["fsid"] in {e.fsid for e in eligible}],
                 "document_check": check,
+                "added": added,
                 "prepare_ms": round((time.monotonic() - started) * 1000),
                 "issues": [{"fsid": k, "reason": REASONS[v]} for k, v in deferred.items()][:10],
                 "remote": {
@@ -315,6 +344,37 @@ def build_server(root: Path) -> FastMCP:
                 root, directory, folder, episodes, documents, expected_sha256 or {}
             )
 
+    def audit_course(folder: str, archive_name: str | None = None) -> dict[str, Any]:
+        """Read-only text, duration, overlap and timing review. Never edits or rejects a draft."""
+        return audit(*load_manifest(root, folder, archive_name))
+
+    async def capture_queue(
+        courses: list[dict[str, str]] | None = None, queue_id: str | None = None,
+        start: bool = False, limit: int = 100,
+    ) -> dict[str, Any]:
+        """Create an ordered queue of scanned folders, or resume by queue_id.
+        Each course has folder and optional archive_name. start=True prepares the next player.
+        """
+        if not 1 <= limit <= 100:
+            raise ValueError("每轮处理 1 至 100 集。")
+        status = queue_status(root, courses, queue_id)
+        # Advance past a fully deferred window, but bound both remote lookups
+        # and the total number of IDs considered by this call.
+        remaining = limit
+        for _ in range(3):
+            if not start or not status["next"] or not remaining:
+                break
+            item = status["next"]
+            job = await resume_capture(item["folder"], item.get("archive_name"), remaining)
+            if job["remote"]["mismatch"] or not job["next"]:
+                status = queue_status(root, None, status["queue_id"])
+            if job["next"]:
+                status["job"] = job
+                break
+            remaining -= job["remote"]["requested"]
+        status["refill"] = bool(start and status["next"] and "job" not in status)
+        return status
+
     def stop_capture() -> str:
         """Close the temporary local capture form."""
         nonlocal capture
@@ -337,6 +397,8 @@ def build_server(root: Path) -> FastMCP:
         start_capture,
         resume_capture,
         capture_documents,
+        audit_course,
+        capture_queue,
         stop_capture,
     ):
         server.add_tool(tool)

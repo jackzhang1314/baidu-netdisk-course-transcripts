@@ -39,6 +39,7 @@ def hints_for(
         expected = str(PurePosixPath(folder) / name)
         if (
             fsid in hints
+            or (episode.md5 and row.get("md5") != episode.md5)
             or PurePosixPath(name).name != name
             or PurePosixPath(name).stem != episode.title
             or expected not in (path, unquote(path))
@@ -54,23 +55,25 @@ def hints_for(
 
 
 async def probe(folder: str, episodes: list[Episode]) -> dict[str, Hint]:
-    """One file_meta call per window. Only ask for a list if metadata rows are missing."""
+    """Reuse one connection for groups of at most ten IDs. Keep partial results."""
     if not episodes:
         return {}
-    if len(episodes) > 10:
-        raise ValueError("百度文件详情每次最多核对 10 集。")
+    if len(episodes) > 100:
+        raise ValueError("每轮最多核对 100 集。")
     found: dict[str, Hint] = {}
     try:
         async with upstream(timeout=12) as session:
-            try:
-                async with asyncio.timeout(6):
-                    result = await session.call_tool(
-                        "file_meta", {"fsids": [int(e.fsid) for e in episodes]}
-                    )
-                    rows = unpack_rows(response_object(result))
-                    found = hints_for(folder, episodes, rows, "file_meta")
-            except (ValueError, TimeoutError):
-                pass
+            for offset in range(0, len(episodes), 10):
+                group = episodes[offset : offset + 10]
+                try:
+                    async with asyncio.timeout(6):
+                        result = await session.call_tool(
+                            "file_meta", {"fsids": [int(e.fsid) for e in group]}
+                        )
+                        rows = unpack_rows(response_object(result))
+                        found.update(hints_for(folder, group, rows, "file_meta"))
+                except (ValueError, TimeoutError):
+                    break
             missing = [e for e in episodes if e.fsid not in found]
             if missing:
                 rows = await page_items(

@@ -164,10 +164,13 @@ class PlayerQueue:
                             if hint and hint.digest
                             else None,
                         }
+                        duration = item.get("duration_s")
+                        if type(duration) is int and 0 < duration <= 86400:
+                            receipt["duration_s"] = duration
                         publish = True
                 if reason not in ("ready", "closed"):
                     attempt = items.setdefault(key, Attempt())
-                    observe(attempt, reason, time.time())
+                    observe(attempt, reason, time.time(), item.get("observed_ms", 0))
                     publish = attempt.deferred
                     receipt = {
                         "fsid": key,
@@ -195,7 +198,7 @@ class PlayerQueue:
 
 def log_event(directory: Path, receipt: dict[str, Any], timing: object) -> None:
     # Never persist the transcript, local route, client-provided strings or sequence.
-    fields = ("fsid", "status", "reason", "characters", "save_ms")
+    fields = ("fsid", "status", "reason", "characters", "save_ms", "duration_s")
     row = {key: receipt[key] for key in fields if key in receipt}
     row["timestamp_ms"] = int(time.time() * 1000)
     if isinstance(timing, dict):

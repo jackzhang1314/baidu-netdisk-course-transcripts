@@ -25,7 +25,9 @@ function inspectPlayer(state, target) {
   ).find(Boolean)?.replace(/ +(?=\.[a-z0-9]{2,5}$)/i, "");
   const list = frame.findIndex(s => /(?:text|文本) 选集 查看全部$/.test(s));
   const end = frame.findIndex((s,i) => i > list && /(?:文本|text) (?:精选|推荐|最近)(?: |$)/.test(s));
-  const ui = {view:"player", top, video:node(/\d+ 文本 视频$/), draft:node(/\d+ 文本 文稿$/),
+  const clock=frame.slice(0,list<0?64:Math.min(list,64)).map(s=>s.match(/^\s*\d+ (?:文本|text) (\d{2}:[0-5]\d:[0-5]\d)(?: |$)/)?.[1]).filter(Boolean);
+  const seconds=clock.length===2 ? clock[1].split(":").reduce((a,b)=>a*60+Number(b),0) : 0;
+  const ui = {view:"player", top,seconds, video:node(/\d+ 文本 视频$/), draft:node(/\d+ 文本 文稿$/),
     close:parseInt(lines.find(s=>/\d+ 关闭按钮$/.test(s))?.trim() ?? ""), adjacent:list < 0 ? null : fileNode(frame.slice(list+1,end<0?undefined:end))};
   if (!top || !matches(top)) return {...ui,state:"switch"};
   if (first < 0) return {...ui,state:ui.draft === null && ui.video !== null &&
@@ -51,15 +53,18 @@ function inspectPlayer(state, target) {
   return {...ui,state:"ready",panel,body};
 }
 
-async function observePlayer(app, job, q) {
+async function observePlayer(app, job, q, fast=false) {
   const e=q.next;
   if (!e) return {action:q.action};
   let calls=0;
   const started=Date.now();
-  let switched=0;
+  let switched=0, duration=0;
   const read=async()=>{
     calls++;
-    return inspectPlayer(await app.getAXState({emit:false,disableDiffing:true}),e);
+    const view=inspectPlayer(await app.getAXState({emit:false,disableDiffing:true}),e);
+    if (view.view==="player" && !["switch","stale"].includes(view.state) && view.seconds)
+      duration=view.seconds;
+    return view;
   };
   const act=async(node,count=1)=>{
     if (!Number.isInteger(node)) throw Error("需重新定位当前控件");
@@ -71,14 +76,14 @@ async function observePlayer(app, job, q) {
   let u=await read();
   if (u.view==="folder") {
     if (q.action==="reopen" && u.folder===job.folder)
-      return {action:"submit",event:{fsid:e.fsid,title:e.title,state:"closed",seq:q.seq}};
+      return {action:"submit",calls,event:{fsid:e.fsid,title:e.title,state:"closed",seq:q.seq}};
     if (u.folder!==job.folder || u.file===null) return {action:"locate_folder"};
     u=await act(u.file,2);
   } else if (u.state!=="ready" && u.state!=="incomplete" && q.action==="reopen") {
     if (u.state==="switch" && !isPrevious(u)) return {action:"locate_folder"};
     const closed=await act(u.close);
     if (closed.view!=="folder") return {action:"check_window"};
-    return {action:"submit",event:{fsid:e.fsid,title:e.title,state:"closed",seq:q.seq}};
+    return {action:"submit",calls,event:{fsid:e.fsid,title:e.title,state:"closed",seq:q.seq}};
   } else if (u.state==="switch" && q.action==="locate" && u.top) {
     if (!isPrevious(u)) return {action:"locate_folder"};
     if (u.adjacent===null && u.video!==null) u=await act(u.video);
@@ -98,22 +103,32 @@ async function observePlayer(app, job, q) {
   }
   if (u.view!=="player") return {action:"check_window"};
   if (q.action==="locate") switched=Date.now()-started;
-  if (u.state==="blank" && u.draft!==null && !u.panel && q.action!=="refresh")
+  // The controller can spend additional internal rounds on a click. Leave
+  // room for those and never reuse a control ID from a previous step.
+  const loading=()=>u.view==="player" && (u.state==="no_entry" ||
+    (u.state==="switch" && (!u.top || isPrevious(u))) ||
+    (u.state==="blank" && u.draft===null && !u.panel));
+  while (fast && calls>=3 && calls<5 && loading() && Date.now()-started<2500)
+    u=await read();
+  if (u.view!=="player") return {action:"check_window"};
+  if (calls<=5 && u.state==="blank" && u.draft!==null && !u.panel && q.action!=="refresh")
     u=await act(u.draft);
   if (u.view!=="player") return {action:"check_window"};
-  // Recheck a newly opened panel for the missing ID or body, without clicking it again.
-  if (calls>=3 && calls<8 && u.state==="blank") u=await read();
+  if (calls>=3 && calls<6 && u.state==="blank") u=await read();
   if (u.view!=="player") return {action:"check_window"};
   if (u.state==="ready") {
-    const again=await read();
-    if (again.state!=="ready" || again.body!==u.body) u={state:"blank"};
+    if (calls>=7) u={state:"blank"};
+    else {
+      const again=await read();
+      if (again.state!=="ready" || again.body!==u.body) u={state:"blank"};
+    }
   }
   const event={fsid:e.fsid,title:e.title,state:u.state,seq:q.seq};
-  if (u.state==="ready") Object.assign(event,{body:u.body,panel:u.panel,complete:true});
-  return {action:"submit",event,calls,switched};
+  if (u.state==="ready") Object.assign(event,{body:u.body,panel:u.panel,complete:true,duration_s:duration});
+  return {action:"submit",event,calls,switched,duration};
 }
 
-async function syncPlayer(tab,job,observation) {
+async function syncPlayer(tab,job,observation,retry=true) {
   const event=observation.event;
   if (!event || await tab.url()!==job.player_url) throw Error("重新核对本轮页面和课节");
   const plan=async()=>JSON.parse(await tab.playwright.getByRole("status").innerText({timeoutMs:2500}));
@@ -126,6 +141,7 @@ async function syncPlayer(tab,job,observation) {
   } catch (error) {
     const after=await plan();
     if (after.receipt?.seq===event.seq && after.receipt.fsid===event.fsid) return after;
+    if (!retry) throw error;
     if (after.seq!==event.seq || after.next?.fsid!==event.fsid || await tab.url()!==job.player_url)
       throw error;
     if (!await field.evaluate((el,expected)=>el.value===expected,payload)) throw error;
@@ -137,10 +153,11 @@ async function syncPlayer(tab,job,observation) {
   return after;
 }
 
-// Spend at most four native operations on a step that also submits.
+// Spend at most three native operations on a step that also submits.
 // Re-read a transient frame once on the next step instead of posting an empty event.
-function playerRunner(app,tab,job) {
+function playerRunner(app,tab,job,fast=true) {
   let q=job, pending=null, transient=0, misses=0, stats=null;
+  let observed=null, duration=0;
   return async function step() {
     if (!q.next) return q;
     const e=q.next;
@@ -149,7 +166,7 @@ function playerRunner(app,tab,job) {
     if (!pending) {
       const cursor=transient ? {...q,action:"wait"} : q;
       let o;
-      try { o=await observePlayer(app,job,cursor); }
+      try { o=await observePlayer(app,job,cursor,fast); }
       catch (error) {
         if (++misses>1) throw error;
         stats.relocations++;
@@ -162,6 +179,9 @@ function playerRunner(app,tab,job) {
       misses=0;
       stats.calls+=o.calls||0;
       stats.switch_ms+=o.switched||0;
+      // When the draft opens the top bar may hide the clock. Never reuse the previous title's clock.
+      if (o.duration) duration=o.duration;
+      if (o.event.state==="ready" && duration) o.event.duration_s=duration;
       // The entry often appears one step after the title, then the draft loads.
       // Allow one check for each phase, bounded even when the UI oscillates.
       if (["blank","switch","stale","no_entry"].includes(o.event.state)) {
@@ -169,22 +189,27 @@ function playerRunner(app,tab,job) {
         if (phase===2) stats.blanks++;
         if (transient<phase && o.calls>=3) {
           transient=phase;
+          observed={state:o.event.state,at:Date.now()};
           return {action:"recheck",state:o.event.state,next:e};
         }
+        if (observed?.state===o.event.state)
+          o.event.observed_ms=Math.min(5000,Math.max(0,Date.now()-observed.at));
       }
+      observed=null;
       transient=0;
       pending=o;
-      if (!o.calls || o.calls>4)
+      if (!o.calls || o.calls>3)
         return {action:"submit",next:e,state:o.event.state,characters:o.event.body?.length};
     }
     if (!pending.event.timing)
       pending.event.timing={...stats,elapsed_ms:Date.now()-stats.started};
     const before=Date.now();
-    q=await syncPlayer(tab,job,pending);
+    q=await syncPlayer(tab,job,pending,false);
     pending=null;
     if (e.fsid!==q.next?.fsid) {
       q.timing={...stats,total_ms:Date.now()-stats.started,submit_ms:Date.now()-before};
       stats=null;
+      duration=0;
     }
     return q;
   };
