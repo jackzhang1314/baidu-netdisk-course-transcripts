@@ -37,6 +37,8 @@ def render_form(
     if pending:
         episode = pending[0]
         upcoming = f"下一节 <strong>{escape(episode.title)}</strong> · ID {episode.fsid}"
+    elif snapshot.deferred:
+        upcoming = "本轮已处理完，请查看课节进度里的暂缓原因。"
     elif snapshot.review:
         upcoming = "没有待保存课节，请在课节进度中核对旧稿或文件冲突。"
     else:
@@ -62,10 +64,22 @@ placeholder="在播放器复制全文，在这里粘贴">{escape(values.get("bod
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>本地课程文稿保存</title><style>{STYLE}</style></head><body><main>
 <header><h1>{escape(snapshot.directory.name)}</h1><a href="{escape(other)}">{switch}</a></header>
-<small>已保存 {snapshot.saved}/{total}　待保存 {len(pending)}　待核对 {snapshot.review}</small>
+<small>已保存 {snapshot.saved}/{total}　待保存 {len(pending)}　暂缓 {len(snapshot.deferred)}　待核对 {snapshot.review}</small>
 <progress value="{snapshot.saved}" max="{max(total, 1)}" aria-label="归档进度"></progress>
 <div class="next">{upcoming}</div>
 <pre role="status" id="result"{style}>{escape(message)}</pre>
 <form method="post" autocomplete="off">{fields}
 <footer><small>仅保存到本机 · 不覆盖不同内容的同名稿</small>
 <button>保存并核对</button></footer></form></main></body></html>""".encode()
+
+def player_form(directory: str, plan: str) -> bytes:
+    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>连续归档</title><style>{STYLE}</style></head><body><main>
+<h1>{escape(directory)}</h1>
+<small>播放器助手 · 按本地文稿恢复进度</small>
+<pre role="status">{escape(plan)}</pre>
+<form method="post" autocomplete="off">
+<label>当前课节观察<textarea name="event" rows="4" spellcheck="false" required></textarea></label>
+<footer><small>仅提交已核对的当前课节</small><button>同步课节</button></footer>
+</form></main></body></html>""".encode()

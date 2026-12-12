@@ -1,0 +1,94 @@
+const {test} = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const helpers = {};
+vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../references/player-step.js"),"utf8"),helpers);
+const {inspectPlayer,observePlayer,syncPlayer}=helpers;
+const e={title:"第二讲",filename:"第二讲.mp4",fsid:"22"};
+const q={next:e,previous:["第一讲"],action:"locate",seq:"seq"};
+const job={folder:"/课程",player_url:"http://127.0.0.1:3000/sample/player"};
+const view=(title,extra="",draft=true)=>[
+  'Window: "视频播放", App: 百度网盘.',
+  '  5 container '+title+' .mp4',
+  '  7 文本 视频',
+  '  8 文本 课件',
+  draft?'  9 文本 文稿':'  9 文本 笔记',
+  extra,'  20 关闭按钮'
+].join("\n");
+const entries='  10 text 选集 查看全部\n  11 文本 第二讲.mp4\n  12 文本 精选';
+const panel=(id,body)=>'  30 HTML 内容 /aidraft?fsid='+id+'&a=3\n    31 文本 '+body;
+const ready=view('第二讲',panel('22','完整稿。'));
+const folder='Window: "百度网盘"\n  1 HTML 内容 index.html#/?path=%2F课程&x=y\n  12 文本 第二讲.mp4';
+function fake(...frames){
+  const clicks=[];
+  return {clicks, async click(id,{clickCount}){clicks.push([id,clickCount])},
+    async getAXState(){assert.ok(frames.length);return frames.shift()}};
+}
+test("rejects unrelated windows, thumbnails, stale IDs, loading and truncated panels",()=>{
+  const inspect=state=>inspectPlayer(state,e).state;
+  assert.equal(inspect(view("第一讲",panel("22","正文。"))),"switch");
+  assert.equal(inspect(view("第二讲","  4 图像 /thumbnail?fsid=22",false)),"no_entry");
+  assert.equal(inspect(view("第二讲",panel("12","正文。"))),"stale");
+  for (const text of ["加载中…","正在加载。","该视频暂不支持此功能。"])
+    assert.equal(inspect(view("第二讲",panel("22",text))),"blank");
+  assert.equal(inspect(view("第二讲",panel("22","文稿，"))),"incomplete");
+  assert.equal(inspect(view("第二讲",panel("22","文稿。")+"\n    32 container showing 0-100 of 110 items")),"incomplete");
+});
+test("skips recommendation, uses only exact folder",async()=>{
+  const app=fake(view("第一讲"),view("第一讲", "  10 text 选集 查看全部\n  11 文本 精选\n  12 文本 第二讲.mp4"),folder);
+  assert.equal((await observePlayer(app,job,q)).action,"check_window");
+  assert.deepEqual(app.clicks,[[7,1],[20,1]]);
+  const wrong=fake(folder.replace("课程","别处"));
+  assert.equal((await observePlayer(wrong,job,q)).action,"locate_folder");
+  assert.deepEqual(wrong.clicks,[]);
+});
+test("handles delayed switch, blank and stable body within nine calls",async()=>{
+  const app=fake(view("第一讲"),view("第一讲",entries),view("第一讲",entries),view("第二讲"),ready,ready);
+  const observation=await observePlayer(app,job,q);
+  assert.deepEqual(app.clicks,[[7,1],[11,1],[9,1]]);
+  assert.equal(observation.event.body,"完整稿。");
+  assert.equal(observation.event.panel,"22");
+});
+test("keeps changing text out of archive and refreshes stale panel only once",async()=>{
+  const changed=await observePlayer(fake(ready,view("第二讲",panel("22","变了。"))),job,q);
+  assert.equal(changed.event.state,"blank");
+  assert.equal(changed.event.body,undefined);
+  const app=fake(view("第二讲",panel("11","旧稿。")),view("第二讲"),view("第二讲",panel("22","加载中")),ready,ready);
+  assert.equal((await observePlayer(app,job,{...q,action:"refresh"})).event.body,"完整稿。");
+  assert.deepEqual(app.clicks,[[7,1],[9,1]]);
+});
+test("acknowledges closing the player before reopening from the directory",async()=>{
+  const app=fake(view("第二讲","",false),folder,folder,ready,ready);
+  assert.equal((await observePlayer(app,job,{...q,action:"reopen"})).event.state,"closed");
+  assert.equal((await observePlayer(app,job,q)).event.body,"完整稿。");
+  assert.deepEqual(app.clicks,[[20,1],[12,2]]);
+});
+test("lost acknowledgement rechecks sequence, never advances twice",async()=>{
+  for(const lost of [true,false]){
+    let count=0, value="";
+    const api={async url(){return job.player_url},playwright:{getByRole(){return {
+      async fill(v){value=v},async click(){if(++count===1)throw Error("timeout")},
+      async evaluate(fn,arg){return fn({value},arg)},
+      async innerText(){return JSON.stringify(lost||count===2?{receipt:{seq:q.seq,fsid:e.fsid}}:q)}
+    }}}};
+    const obs=await observePlayer(fake(ready,ready),job,q);
+    assert.equal((await syncPlayer(api,job,obs)).receipt.fsid,"22");
+    assert.equal(count,lost?1:2);
+  }
+});
+test("runner keeps event private, updates cursor and stops without rereading the app",async()=>{
+  let saved;
+  const tab={async url(){return job.player_url},playwright:{getByRole(){return {
+    async fill(v){saved=JSON.parse(v)},async click(){},
+    async innerText(){return JSON.stringify({receipt:{seq:q.seq,fsid:e.fsid},saved:1,next:null,action:"stop"})}
+  }}}};
+  const step=helpers.playerRunner(fake(ready,ready),tab,{...job,...q});
+  const first=await step();
+  assert.equal(first.action,"submit");
+  assert.ok(!JSON.stringify(first).includes("完整稿"));
+  assert.equal((await step()).saved,1);
+  assert.equal(saved.body,"完整稿。");
+  assert.equal((await step()).action,"stop");
+});

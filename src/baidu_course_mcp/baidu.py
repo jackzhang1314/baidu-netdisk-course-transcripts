@@ -111,7 +111,8 @@ def unpack_rows(data: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 async def page_items(
-    session: ClientSession, tool: str, args: dict[str, Any], search: bool = False
+    session: ClientSession, tool: str, args: dict[str, Any], search: bool = False,
+    *, wanted: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     items: dict[str, dict[str, Any]] = {}
     for page in range(1, 501):
@@ -133,7 +134,7 @@ async def page_items(
         if not batch.keys() - items.keys():
             raise ValueError("百度返回了重复分页，文件清单可能不完整。")
         items.update(batch)
-        if more in (0, "0", False):
+        if (wanted and wanted.issubset(items)) or more in (0, "0", False):
             return list(items.values())
     raise ValueError("分页超过本次调用上限，请指定更小的目录范围。")
 

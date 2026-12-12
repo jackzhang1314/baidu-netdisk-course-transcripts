@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
+from .checkpoint import REASONS, read_attempts
 from .archive import Episode, archive_path, archive_status, atomic_write, read_manifest
 
 COURSE_REPORT = "百度网盘课节进度.md"
@@ -32,10 +33,16 @@ class CourseSnapshot:
     """Cache only verified, unchanged files for the lifetime of a local capture."""
     directory: Path
     statuses: list[tuple[Episode, str]] = field(default_factory=list)
+    deferred: dict[str, str] = field(default_factory=dict)
     _verified: dict[Episode, tuple[int, ...]] = field(default_factory=dict)
 
     def inspect(self, episodes: list[Episode]) -> None:
         self.statuses = [(e, self._status(e)) for e in episodes]
+        attempts = read_attempts(self.directory)
+        self.deferred = {
+            e.fsid: attempts[e.fsid].reason for e, status in self.statuses
+            if status == "missing" and e.fsid in attempts and attempts[e.fsid].deferred
+        }
 
     def _status(self, episode: Episode) -> str:
         try:
@@ -61,11 +68,11 @@ class CourseSnapshot:
 
     @property
     def pending(self) -> list[Episode]:
-        return [e for e, status in self.statuses if status == "missing"]
+        return [e for e, status in self.statuses if status == "missing" and e.fsid not in self.deferred]
 
     @property
     def review(self) -> int:
-        return len(self.statuses) - self.saved - len(self.pending)
+        return sum(status in ("unverified", "conflict") for _, status in self.statuses)
 
 
 def write_report(path: Path, lines: list[str]) -> None:
@@ -82,12 +89,16 @@ def write_course_report(snapshot: CourseSnapshot) -> None:
     directory, statuses = snapshot.directory, snapshot.statuses
     total = len(statuses)
     remaining = [(episode, status) for episode, status in statuses if status != "saved"]
-    remaining.sort(key=lambda row: row[1] != "missing")
+    remaining.sort(key=lambda row: (row[0].fsid in snapshot.deferred, row[1] != "missing"))
     saved = total - len(remaining)
     next_title = (
         f"下一项为 **{label(remaining[0][0].title)}**（{LABELS[remaining[0][1]]}）。"
         if remaining else "当前清单的课节已全部保存。"
     )
+    if snapshot.deferred:
+        if not snapshot.pending:
+            next_title = "本轮没有可自动继续的课节。"
+        next_title += f" 其中 {len(snapshot.deferred)} 节已暂缓，可单独复查。"
     timestamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %z")
     lines = [
         "# 百度网盘课节进度", "", f"课程目录为 **{label(directory.name)}**。",
@@ -99,7 +110,9 @@ def write_course_report(snapshot: CourseSnapshot) -> None:
         title = label(episode.title)
         if status == "saved":
             title = f"[{title}]({quote(episode.filename)})"
-        lines.append(f"| `{episode.fsid}` | {title} | {LABELS.get(status, '已保存')} |")
+        reason = snapshot.deferred.get(episode.fsid)
+        detail = f"暂缓 · {REASONS[reason]}" if reason else LABELS.get(status, "已保存")
+        lines.append(f"| `{episode.fsid}` | {title} | {detail} |")
     write_report(directory / COURSE_REPORT, lines)
 
 

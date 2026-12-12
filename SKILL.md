@@ -9,21 +9,21 @@ description: 用百度网盘官方 MCP 查找、递归盘点课程视频，用 M
 
 ## 先找续跑位置
 
-- **继续已有课程**。从归档根目录的「百度网盘归档总览.md」进入课程。用已有清单的网盘路径和原 archive_name（若有）调用 course_status(folder, pending_limit=5)。只取待保存项和统计，已完成就跳过。除非用户要同步网盘变化或清单缺失，不重复搜索或扫描。旧版工具无 pending_limit 时读完整状态。
+- **继续已有课程**。从归档根目录的「百度网盘归档总览.md」进入课程。用已有清单的网盘路径和原 archive_name（若有）直接调用 resume_capture。仅查看进度时用 course_status(folder, pending_limit=5)。除非用户要同步网盘变化或清单缺失，不重复搜索或扫描。旧版工具无 pending_limit 时读完整状态。
 - **批量查找**。多个名称首次调用 prepare_course_batch(names)，保存 batch_id。之后用 resume_course_batch(batch_id)，直到 pending 为零，可先处理已定位项。查不到或失败的最后用 retry_unresolved 重试一轮，遇到限流用 limit=1。不要无限重试。course_batch_status 提供全量对账。旧版工具可重复传入原名称列表。
 - **单门新课**。名称用 find_course_folders，已知绝对路径就直接用。重名先根据父目录、编号或用户提供的截图核对，仍无法确定再让用户选。批次内用 choose_course_batch_folder 记住选择。
-- **首次盘点**。仅对选定范围调用 scan_course_tree，按 courses 顺序处理各有视频的目录。续跑用 course_tree_status。需要续写指定本地目录时，用 scan_course、course_status、start_capture，并传相同的 archive_name。
+- **首次盘点**。仅对选定范围调用 scan_course_tree，按 courses 顺序处理各有视频的目录。续跑用 course_tree_status。需要续写指定本地目录时，用 scan_course、course_status、resume_capture，并传相同的 archive_name。
 
 ## 连续保存
 
-1. 对待处理目录调用一次 start_capture。用 Computer Use 在本机 Safari 打开 url，保持该页和播放器可用。核对 next 的课节标题和文件 ID。首次可先试一节，成功后按用户范围继续。
-2. 在 Mac 百度网盘客户端 com.baidu.netdisk 里优先用「视频 → 选集」切换，必要时精确搜索视频名。等播放器标题、文稿面板文件 ID 与清单一致，且正文加载完成。操作拆成短调用。详见 [播放器操作与核对辅助函数](references/computer-use.md)。
-3. **复制长稿**。从当前文稿快照取得含 fsid、开头、末端和截断标记的核对 JSON，一次填入表单，无需再填 ID。用播放器「复制」和 Safari 系统粘贴提交正文。确认成功回执的 ID、字数及下一节。无需每集重开表单或读取完整课程清单。失败时核对保留的输入，重新复制正确正文。无法证实完整的课节记为待补，继续其他课节。
-4. **完整短稿**。已确认标题、ID 和全文结尾时，可将少量已核对正文用 batch_url 一次提交。逐条看回执，仅重试失败项。批量页不代替正文完整性核对。禁止把截断快照当完整稿。
-5. 结束时用不带 pending_limit 的 course_status 对账，区分 saved、missing、unverified（旧稿）及 conflict。保留原文件。用 stop_capture 关闭表单。交付目录链接、已保存数、本次新增数及待处理课节和原因。
+1. 已有清单直接调用 `resume_capture(folder, archive_name)`。每次按磁盘对账，仅对下一组最多 10 个待办 ID 调百度官方 file_meta。缺行时自动分页查询 file_video_list。查看 remote 的 verified、mismatch 和 unavailable。位置变化先暂缓，服务暂不可用时按本地清单核对客户端。摘要、字幕片段和空 content 都不能代替播放器全文。
+2. 用 Computer Use 在内置浏览器打开本轮 player_url，保留窗口。按 [播放器操作](references/computer-use.md) 使用 [播放器辅助函数](references/player-step.js)。从原目录打开第一集，其后只在「视频 → 选集」中精确匹配下一集文件名。排除推荐区。播放器标题、文稿面板文件 ID、首尾、连续两次正文均通过后才提交。每次操作只执行一次 step，分开读取与提交，回执提供下一节。按用户指定数量停止，禁止因队列还有课节扩大范围。
+3. 空白、旧面板、无入口和切集延迟交给队列。根据返回状态继续短调用。每阶段最多 3 次观察，满 5 秒时在下次观察提前结束该阶段。空白或旧面板最多刷新一次，再重开一次。仍无稿就记下原因，继续其他课节。发现截断优先用下面的复制流程补齐，无法证实完整时保留暂缓。不要生成新文稿、下载视频或自行转写。
+4. action 为 refill 就用原参数续取下一组。stop 后用完整 course_status 对账。missing 含 deferred，remaining 为可自动继续数。旧格式 unverified 和冲突 conflict 均保留。需要补查时，只把已确认值得重试的暂缓 ID 字符串传给 retry_ids。用 stop_capture 关闭本机页，交付目录、已保存数、本次新增数、待处理课节和原因。
 
-## 恢复与准备
+## 中断恢复与备用流程
 
-- 表单中断后调用 start_capture，复用同一进程中的现有课程页。播放器无文稿入口时重新打开一次，仍无入口就记录并跳过。视频列表缺正文不能证明播放器缺稿。未经同意不另做转写。
-- 单集保存或一批提交后自动更新「百度网盘课节进度.md」和总览。回执提示进度未更新时先核对实际保存状态，再处理同名文档或目录权限，用 refresh_archive_progress 重建。扫描发现原有目录或课节缺失时先核对，保留旧清单。
+- 一旦播放器控制中断、窗口失效、页面过期或提交结果不明，控制恢复后主动重新调用 resume_capture，沿用路径和 archive_name。不等用户再说继续。重新绑定本轮页面和播放器，按新的 next 继续。磁盘已保存的跳过，未保存的重新读取。恢复时不传 retry_ids，不要重扫全课。无法恢复登录或授权时保留进度并说明阻碍。
+- 复制长稿时用返回的 url 打开 Safari 单集页。按操作说明取首尾锚点和截断标记，用播放器「复制」粘贴全文，核对回执。少量已核实完整的短稿可用 batch_url。切回连续模式前重新调用 resume_capture。旧进程没有新工具时，用已注册命令新起 stdio 进程，或用 start_capture 和 course_status 逐集恢复。
+- 进度报告更新失败时先检查文件和同名文档，再运行 refresh_archive_progress。报告重建不改变正文或暂缓记录。扫描发现原有目录或课节缺失时保留旧清单。
 - 使用 baidu-course-transcripts MCP。缺工具先查 Codex、uv、项目依赖、启动路径和本机凭证，见 [安装说明](https://github.com/jackzhang1314/baidu-netdisk-course-transcripts#安装到-codex)。Mac 客户端登录与 MCP 授权互相独立。登录失效时保留进度，在正式登录页面提示用户完成登录。

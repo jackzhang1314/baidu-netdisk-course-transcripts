@@ -10,6 +10,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from .archive import (
+    Episode,
     atomic_write,
     course_path,
     episodes_for,
@@ -19,7 +20,9 @@ from .archive import (
 from .baidu import absolute_folder, authorize, list_course, search_folders, walk_courses
 from .batch import prepare_batch, read_batch, select_folder
 from .capture import Capture
-from .progress import COURSE_REPORT, PROJECT_REPORT, episode_status, refresh_progress
+from .checkpoint import REASONS, journal
+from .preflight import probe
+from .progress import COURSE_REPORT, PROJECT_REPORT, CourseSnapshot, refresh_progress
 
 
 def build_server(root: Path) -> FastMCP:
@@ -154,20 +157,24 @@ def build_server(root: Path) -> FastMCP:
         if pending_limit is not None and not 1 <= pending_limit <= 100:
             raise ValueError("待保存课节数量须在 1 至 100 之间。")
         directory, episodes = load_manifest(root, folder, archive_name)
+        snapshot = CourseSnapshot(directory)
+        snapshot.inspect(episodes)
         rows = [
             {
                 "fsid": e.fsid,
                 "title": e.title,
                 "filename": e.filename,
-                "status": episode_status(directory, e),
+                "status": status,
+                **({"deferred": snapshot.deferred[e.fsid]} if e.fsid in snapshot.deferred else {}),
             }
-            for e in episodes
+            for e, status in snapshot.statuses
         ]
-        pending = [row for row in rows if row["status"] == "missing"]
+        pending = [row for row in rows if row["status"] == "missing" and "deferred" not in row]
         return {
             "directory": str(directory),
             "total": len(rows),
-            "missing": len(pending),
+            "missing": len(pending) + len(snapshot.deferred),
+            "deferred": len(snapshot.deferred),
             "review": sum(row["status"] in ("conflict", "unverified") for row in rows),
             "next": pending[0] if pending else None,
             "saved": sum(row["status"] == "saved" for row in rows),
@@ -188,6 +195,10 @@ def build_server(root: Path) -> FastMCP:
                 or capture.episodes != episodes or capture.course != folder):
             stop_capture()
             capture = Capture(directory, episodes, root)
+        with capture.lock:
+            return capture_info(capture, directory, episodes)
+
+    def capture_info(capture: Capture, directory: Path, episodes: list[Episode]) -> dict[str, Any]:
         status = capture.snapshot
         warning = ""
         try:
@@ -198,10 +209,60 @@ def build_server(root: Path) -> FastMCP:
         pending = status.pending
         return {
             "url": capture.url, "batch_url": capture.batch_url, "directory": str(directory),
-            "total": len(episodes), "saved": status.saved, "missing": len(pending),
+            "total": len(episodes), "saved": status.saved, "missing": len(pending) + len(status.deferred),
+            "deferred": len(status.deferred),
             "review": status.review, "warning": warning,
             "next": {"fsid": pending[0].fsid, "title": pending[0].title} if pending else None,
         }
+
+    async def resume_capture(
+        folder: str, archive_name: str | None = None, limit: int = 10,
+        retry_ids: list[str] | None = None, check_remote: bool = True,
+    ) -> dict[str, Any]:
+        """Reconcile disk, check up to 10 pending IDs with Baidu and resume the player queue.
+        Only retry_ids explicitly requeue deferred episodes. Call again on refill or restart.
+        """
+        if not 1 <= limit <= 10:
+            raise ValueError("每轮处理 1 至 10 集。")
+        directory, episodes = load_manifest(root, folder, archive_name)
+        snapshot = CourseSnapshot(directory)
+        snapshot.inspect(episodes)
+        if retry_ids:
+            if not set(retry_ids).issubset(snapshot.deferred):
+                raise ValueError("只能重试当前课程已暂缓的文件 ID。")
+            with journal(directory) as items:
+                for key in retry_ids:
+                    items.pop(key, None)
+            snapshot.inspect(episodes)
+        window = snapshot.pending[:limit]
+        hints = await probe(folder, window) if check_remote and window else {}
+        if load_manifest(root, folder, archive_name) != (directory, episodes):
+            raise ValueError("查询期间清单发生变化，请重新续跑。")
+        info = start_capture(folder, archive_name)
+        assert capture is not None
+        with capture.lock:
+            queue = capture.player
+            queue.prepare(window, hints)
+            if any(h.mismatch for h in hints.values()):
+                warning = queue.publish({}).get("warning")
+                if warning:
+                    info["warning"] = warning
+            plan = queue.plan()
+            deferred = queue.snapshot.deferred
+            eligible = set(queue.snapshot.pending)
+            return {
+                **info, **plan, "player_url": capture.player_url, "folder": folder,
+                "pending_ids": [e.fsid for e in window if e in eligible],
+                "issues": [{"fsid": k, "reason": REASONS[v]} for k,v in deferred.items()][:10],
+                "remote": {
+                    "requested": len(window) if check_remote else 0,
+                    "verified": sum(not h.mismatch for h in hints.values()),
+                    "text_candidates": sum(bool(h.digest) for h in hints.values()),
+                    "unavailable": len(window)-len(hints) if check_remote else 0,
+                    "mismatch": sum(h.mismatch for h in hints.values()),
+                    "sources": sorted({h.source for h in hints.values()}),
+                },
+            }
 
     def stop_capture() -> str:
         """Close the temporary local capture form."""
@@ -223,6 +284,7 @@ def build_server(root: Path) -> FastMCP:
         course_status,
         refresh_archive_progress,
         start_capture,
+        resume_capture,
         stop_capture,
     ):
         server.add_tool(tool)

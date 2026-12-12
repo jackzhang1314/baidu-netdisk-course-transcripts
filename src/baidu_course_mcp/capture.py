@@ -9,7 +9,8 @@ from threading import Lock, Thread
 from urllib.parse import parse_qs
 
 from .archive import Episode, read_manifest, save_transcript
-from .form import render_form
+from .form import player_form, render_form
+from .player import PlayerQueue
 from .progress import CourseSnapshot, refresh_progress
 
 MAX_REQUEST = 4_000_000
@@ -68,11 +69,14 @@ class Capture:
     def __init__(self, directory: Path, episodes: list[Episode], root: Path | None = None) -> None:
         route = "/" + secrets.token_urlsafe(24)
         batch_route = route + "/batch"
+        player_route = route + "/player"
+        routes = (route, batch_route, player_route)
         index = {episode.fsid: episode for episode in episodes}
 
         snapshot = CourseSnapshot(directory)
         snapshot.inspect(episodes)
-        lock = Lock()
+        self.lock = lock = Lock()
+        self.player = player = PlayerQueue(root or directory, snapshot, episodes)
         manifest = directory / "课程清单.json"
         original_course = read_manifest(directory)[0] if manifest.is_file() else None
         self.course = original_course
@@ -90,6 +94,13 @@ class Capture:
                 content = render_form(
                     snapshot, batch, message, values, route if batch else batch_route
                 )
+                self.respond(status, content)
+
+            def player_page(self, receipt: dict[str, object]) -> None:
+                data = json.dumps({**player.plan(), "receipt": receipt},ensure_ascii=False)
+                self.respond(HTTPStatus.OK, player_form(directory.name,data))
+
+            def respond(self, status: HTTPStatus, content: bytes) -> None:
                 self.send_response(status)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(content)))
@@ -103,15 +114,18 @@ class Capture:
                 self.wfile.write(content)
 
             def do_GET(self) -> None:
-                if self.path not in (route, batch_route):
+                if self.path not in routes:
                     self.send_error(HTTPStatus.NOT_FOUND)
                     return
                 with lock:
                     snapshot.inspect(episodes)
-                    self.page(HTTPStatus.OK, "等待保存", {})
+                    if self.path == player_route:
+                        self.player_page({})
+                    else:
+                        self.page(HTTPStatus.OK, "等待保存", {})
 
             def do_POST(self) -> None:
-                if self.path not in (route, batch_route):
+                if self.path not in routes:
                     self.send_error(HTTPStatus.NOT_FOUND)
                     return
                 fields: dict[str, str] = {}
@@ -130,6 +144,9 @@ class Capture:
                             episodes,
                         ):
                             raise ValueError("课程清单已变化，请重新打开保存页核对课节。")
+                        if self.path == player_route:
+                            self.player_page(player.event(fields["event"]))
+                            return
                         if self.path == batch_route:
                             self.save_batch(fields["batch"])
                             return
@@ -196,6 +213,7 @@ class Capture:
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}{route}"
         self.batch_url = self.url + "/batch"
+        self.player_url = self.url + "/player"
         self.thread = Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
         self.thread.start()
 
