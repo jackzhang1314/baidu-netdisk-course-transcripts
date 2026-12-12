@@ -1,6 +1,7 @@
 """One bounded window of player work, reconciled with disk after every submission."""
 
 import json
+import os
 import re
 import secrets
 import time
@@ -9,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .archive import Episode, archive_path, header, save_transcript
+from .archive import Episode, archive_path, save_transcript, verified_body
 from .checkpoint import Attempt, journal, observe, read_attempts
 from .preflight import Hint, digest
 from .progress import CourseSnapshot, refresh_progress
@@ -91,13 +92,14 @@ class PlayerQueue:
             stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
             cached = self._hashes.get(e)
             if not cached or cached[0] != stamp:
-                text = path.read_text(encoding="utf-8").removeprefix(header(e))
+                text = verified_body(e, path.read_text(encoding="utf-8"))
                 cached = self._hashes[e] = (stamp, digest(text))
             if cached[1] == fingerprint:
                 return True
         return False
 
     def event(self, payload: str) -> dict[str, Any]:
+        started = time.monotonic()
         item = json.loads(payload)
         if not isinstance(item, dict) or not isinstance(item.get("fsid"), str):
             raise ValueError("请提交清单内的文件 ID。")
@@ -176,7 +178,11 @@ class PlayerQueue:
         self.seq = secrets.token_hex(12)
         self._last_payload = sha256(payload.encode()).hexdigest()
         self.last = receipt
-        return receipt if not publish else self.publish(receipt)
+        if publish:
+            self.publish(receipt)
+        receipt["save_ms"] = round((time.monotonic() - started) * 1000, 1)
+        log_event(self.directory, receipt, item.get("timing"))
+        return receipt
 
     def publish(self, receipt: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -185,3 +191,22 @@ class PlayerQueue:
             self.snapshot.inspect(self.episodes)
             receipt["warning"] = "请运行 refresh_archive_progress 重建进度。"
         return receipt
+
+
+def log_event(directory: Path, receipt: dict[str, Any], timing: object) -> None:
+    # Never persist the transcript, local route, client-provided strings or sequence.
+    fields = ("fsid", "status", "reason", "characters", "save_ms")
+    row = {key: receipt[key] for key in fields if key in receipt}
+    row["timestamp_ms"] = int(time.time() * 1000)
+    if isinstance(timing, dict):
+        for k in ("steps", "calls", "switch_ms", "blanks", "relocations", "elapsed_ms"):
+            value = timing.get(k)
+            if type(value) is int and 0 <= value <= 86_400_000:
+                row[k] = value
+    try:
+        path = directory / ".baidu-timing.jsonl"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as log:
+            log.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        receipt["timing_warning"] = "记录耗时失败，归档回执仍有效。"

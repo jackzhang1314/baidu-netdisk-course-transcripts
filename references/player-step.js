@@ -55,6 +55,8 @@ async function observePlayer(app, job, q) {
   const e=q.next;
   if (!e) return {action:q.action};
   let calls=0;
+  const started=Date.now();
+  let switched=0;
   const read=async()=>{
     calls++;
     return inspectPlayer(await app.getAXState({emit:false,disableDiffing:true}),e);
@@ -95,6 +97,7 @@ async function observePlayer(app, job, q) {
       u=await act(u.draft);
   }
   if (u.view!=="player") return {action:"check_window"};
+  if (q.action==="locate") switched=Date.now()-started;
   if (u.state==="blank" && u.draft!==null && !u.panel && q.action!=="refresh")
     u=await act(u.draft);
   if (u.view!=="player") return {action:"check_window"};
@@ -107,7 +110,7 @@ async function observePlayer(app, job, q) {
   }
   const event={fsid:e.fsid,title:e.title,state:u.state,seq:q.seq};
   if (u.state==="ready") Object.assign(event,{body:u.body,panel:u.panel,complete:true});
-  return {action:"submit",event};
+  return {action:"submit",event,calls,switched};
 }
 
 async function syncPlayer(tab,job,observation) {
@@ -134,19 +137,55 @@ async function syncPlayer(tab,job,observation) {
   return after;
 }
 
-// Keep the cursor in one object. One call observes the app, the next commits to localhost.
+// Spend at most four native operations on a step that also submits.
+// Re-read a transient frame once on the next step instead of posting an empty event.
 function playerRunner(app,tab,job) {
-  let q=job, pending=null;
+  let q=job, pending=null, transient=0, misses=0, stats=null;
   return async function step() {
     if (!q.next) return q;
+    const e=q.next;
+    if (!stats) stats={started:Date.now(),steps:0,calls:0,switch_ms:0,blanks:0,relocations:0};
+    stats.steps++;
     if (!pending) {
-      const observation=await observePlayer(app,job,q);
-      if (observation.action!=="submit") return {action:observation.action,next:q.next};
-      pending=observation;
-      return {action:"submit",next:q.next,state:pending.event.state,characters:pending.event.body?.length};
+      const cursor=transient ? {...q,action:"wait"} : q;
+      let o;
+      try { o=await observePlayer(app,job,cursor); }
+      catch (error) {
+        if (++misses>1) throw error;
+        stats.relocations++;
+        return {action:"recheck",next:e};
+      }
+      if (o.action!=="submit") {
+        if (++misses>2) return {action:"resume",next:e};
+        return {action:o.action,next:e};
+      }
+      misses=0;
+      stats.calls+=o.calls||0;
+      stats.switch_ms+=o.switched||0;
+      // The entry often appears one step after the title, then the draft loads.
+      // Allow one check for each phase, bounded even when the UI oscillates.
+      if (["blank","switch","stale","no_entry"].includes(o.event.state)) {
+        const phase=["switch","no_entry"].includes(o.event.state) ? 1 : 2;
+        if (phase===2) stats.blanks++;
+        if (transient<phase && o.calls>=3) {
+          transient=phase;
+          return {action:"recheck",state:o.event.state,next:e};
+        }
+      }
+      transient=0;
+      pending=o;
+      if (!o.calls || o.calls>4)
+        return {action:"submit",next:e,state:o.event.state,characters:o.event.body?.length};
     }
+    if (!pending.event.timing)
+      pending.event.timing={...stats,elapsed_ms:Date.now()-stats.started};
+    const before=Date.now();
     q=await syncPlayer(tab,job,pending);
     pending=null;
+    if (e.fsid!==q.next?.fsid) {
+      q.timing={...stats,total_ms:Date.now()-stats.started,submit_ms:Date.now()-before};
+      stats=null;
+    }
     return q;
   };
 }

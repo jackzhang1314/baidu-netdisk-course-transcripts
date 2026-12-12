@@ -135,7 +135,7 @@ class PlayerTests(unittest.IsolatedAsyncioTestCase):
     async def test_mcp_window_refill_and_selective_retry(self) -> None:
         save_transcript(self.directory, self.episodes[0], "已保存。")
         server = build_server(self.root)
-        args = {"folder": "/课程", "limit": 1}
+        args = {"folder": "/课程", "limit": 1, "check_documents": False}
         async with create_connected_server_and_client_session(server) as client:
             try:
                 with patch(

@@ -86,9 +86,53 @@ test("runner keeps event private, updates cursor and stops without rereading the
   }}}};
   const step=helpers.playerRunner(fake(ready,ready),tab,{...job,...q});
   const first=await step();
-  assert.equal(first.action,"submit");
+  assert.equal(first.action,"stop");
   assert.ok(!JSON.stringify(first).includes("完整稿"));
   assert.equal((await step()).saved,1);
   assert.equal(saved.body,"完整稿。");
   assert.equal((await step()).action,"stop");
+});
+test("delayed entry then blank uses three short steps and a single submission",async()=>{
+  const loading=view("第二讲",panel("22","加载中"));
+  const app=fake(view("第一讲"),view("第一讲",entries),view("第二讲","",false),
+    view("第二讲"),loading,loading,ready,ready);
+  const events=[];
+  const tab={async url(){return job.player_url},playwright:{getByRole(){return {
+    async fill(v){events.push(JSON.parse(v))},async click(){},
+    async innerText(){return JSON.stringify({receipt:{seq:q.seq,fsid:e.fsid},saved:1,next:null,action:"stop"})}
+  }}}};
+  const step=helpers.playerRunner(app,tab,{...job,...q});
+  for(const state of ["no_entry","blank"]){
+    const result=await step();
+    assert.equal(result.action,"recheck");
+    assert.equal(result.state,state);
+    assert.equal(events.length,0);
+  }
+  const result=await step();
+  assert.equal(result.saved,1);
+  assert.equal(events.length,1);
+  assert.equal(events[0].timing.steps,3);
+  assert.equal(events[0].timing.blanks,1);
+  assert.equal(events[0].body,"完整稿。");
+  assert.deepEqual(app.clicks,[[7,1],[11,1],[9,1]]);
+});
+test("a persistent missing entry reaches the server and window failures stay bounded",async()=>{
+  const absent=view("第二讲","",false);
+  const app=fake(folder,absent,absent);
+  let sent;
+  const tab={async url(){return job.player_url},playwright:{getByRole(){return {
+    async fill(v){sent=JSON.parse(v)},async click(){},
+    async innerText(){return JSON.stringify({...q,action:"wait",receipt:{seq:q.seq,fsid:e.fsid}})}
+  }}}};
+  const step=helpers.playerRunner(app,tab,{...job,...q});
+  assert.equal((await step()).action,"recheck");
+  assert.equal((await step()).action,"wait");
+  assert.equal(sent.state,"no_entry");
+  const broken=helpers.playerRunner({async getAXState(){throw Error("window lost")}},tab,{...job,...q});
+  assert.equal((await broken()).action,"recheck");
+  await assert.rejects(broken(),/window lost/);
+  const wrong=folder.replace("课程","别处");
+  const missing=helpers.playerRunner(fake(wrong,wrong,wrong),tab,{...job,...q});
+  for(const action of ["locate_folder","locate_folder","resume"])
+    assert.equal((await missing()).action,action);
 });

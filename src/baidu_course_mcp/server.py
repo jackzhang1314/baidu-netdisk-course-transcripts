@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import logging
+import time
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -22,6 +23,7 @@ from .batch import prepare_batch, read_batch, select_folder
 from .capture import Capture
 from .checkpoint import REASONS, journal
 from .preflight import probe
+from .documents import candidates, discover, capture_docs
 from .progress import COURSE_REPORT, PROJECT_REPORT, CourseSnapshot, refresh_progress
 
 
@@ -29,6 +31,8 @@ def build_server(root: Path) -> FastMCP:
     server = FastMCP("baidu-course-transcripts")
     capture: Capture | None = None
     batch_lock = asyncio.Lock()
+    document_lock = asyncio.Lock()
+    catalog: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
     async def find_course_folders(names: list[str], within: str = "/") -> list[dict[str, Any]]:
         """Find course folders by name. Duplicate exact matches return candidate paths."""
@@ -216,8 +220,12 @@ def build_server(root: Path) -> FastMCP:
         }
 
     async def resume_capture(
-        folder: str, archive_name: str | None = None, limit: int = 10,
-        retry_ids: list[str] | None = None, check_remote: bool = True,
+        folder: str,
+        archive_name: str | None = None,
+        limit: int = 10,
+        retry_ids: list[str] | None = None,
+        check_remote: bool = True,
+        check_documents: bool = True,
     ) -> dict[str, Any]:
         """Reconcile disk, check up to 10 pending IDs with Baidu and resume the player queue.
         Only retry_ids explicitly requeue deferred episodes. Call again on refill or restart.
@@ -235,7 +243,28 @@ def build_server(root: Path) -> FastMCP:
                     items.pop(key, None)
             snapshot.inspect(episodes)
         window = snapshot.pending[:limit]
-        hints = await probe(folder, window) if check_remote and window else {}
+        started = time.monotonic()
+
+        async def lookup_documents() -> tuple[str, list[dict[str, Any]]]:
+            if not (window and check_documents and check_remote):
+                return "skipped", []
+            try:
+                if folder not in catalog or time.monotonic() - catalog[folder][0] > 300:
+                    catalog[folder] = (time.monotonic(), await discover(folder))
+                return "ok", catalog[folder][1]
+            except (OSError, ValueError, TimeoutError):
+                return "unavailable", []
+
+        async with asyncio.TaskGroup() as group:
+            listing = group.create_task(lookup_documents())
+            hints = await probe(folder, window) if check_remote and window else {}
+        check, rows = listing.result()
+        docs = candidates(folder, window, hints, rows)
+        docs = [
+            doc
+            for doc in docs
+            if sum(e.title == PurePosixPath(doc["filename"]).stem for e in episodes) == 1
+        ]
         if load_manifest(root, folder, archive_name) != (directory, episodes):
             raise ValueError("查询期间清单发生变化，请重新续跑。")
         info = start_capture(folder, archive_name)
@@ -251,18 +280,40 @@ def build_server(root: Path) -> FastMCP:
             deferred = queue.snapshot.deferred
             eligible = set(queue.snapshot.pending)
             return {
-                **info, **plan, "player_url": capture.player_url, "folder": folder,
+                **info,
+                **plan,
+                "player_url": capture.player_url,
+                "folder": folder,
                 "pending_ids": [e.fsid for e in window if e in eligible],
-                "issues": [{"fsid": k, "reason": REASONS[v]} for k,v in deferred.items()][:10],
+                "documents": [doc for doc in docs if doc["fsid"] in {e.fsid for e in eligible}],
+                "document_check": check,
+                "prepare_ms": round((time.monotonic() - started) * 1000),
+                "issues": [{"fsid": k, "reason": REASONS[v]} for k, v in deferred.items()][:10],
                 "remote": {
                     "requested": len(window) if check_remote else 0,
                     "verified": sum(not h.mismatch for h in hints.values()),
                     "text_candidates": sum(bool(h.digest) for h in hints.values()),
-                    "unavailable": len(window)-len(hints) if check_remote else 0,
+                    "unavailable": len(window) - len(hints) if check_remote else 0,
                     "mismatch": sum(h.mismatch for h in hints.values()),
                     "sources": sorted({h.source for h in hints.values()}),
                 },
             }
+
+    async def capture_documents(
+        folder: str,
+        documents: dict[str, str],
+        archive_name: str | None = None,
+        expected_sha256: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Read 1-5 verified same-folder documents by video ID -> document ID.
+        Save only with independent whitespace-free SHA-256 by video ID. Otherwise return a preview.
+        Reuse the same arguments while running. Resume the player queue after saving.
+        """
+        async with document_lock:
+            directory, episodes = load_manifest(root, folder, archive_name)
+            return await capture_docs(
+                root, directory, folder, episodes, documents, expected_sha256 or {}
+            )
 
     def stop_capture() -> str:
         """Close the temporary local capture form."""
@@ -285,6 +336,7 @@ def build_server(root: Path) -> FastMCP:
         refresh_archive_progress,
         start_capture,
         resume_capture,
+        capture_documents,
         stop_capture,
     ):
         server.add_tool(tool)

@@ -1,6 +1,6 @@
 # 百度网盘课程文稿归档
 
-把百度网盘课程视频里的现成逐字稿逐集保存为 Markdown。百度官方 MCP 提供视频清单，Codex 的 Computer Use 从已登录的 Mac 网盘播放器读取「文稿」，本地 MCP 负责按目录保存、校验和续跑。
+把百度网盘课程视频里的现成逐字稿逐集保存为 Markdown。百度官方 MCP 提供视频清单和独立文档读取，Codex 的 Computer Use 从已登录的 Mac 网盘播放器读取「文稿」，本地 MCP 负责按目录保存、校验和续跑。
 
 ## 准备
 
@@ -29,7 +29,7 @@
     cp -n references/computer-use.md "$skill_dir/references/computer-use.md"
     cp -n references/player-step.js "$skill_dir/references/player-step.js"
 
-升级已有安装时，先比对并保留自定义修改，再同步上面三个文件。运行 uv sync --locked，重新加载 MCP 和 Skill。工具列表出现 resume_capture 后即可使用新版。
+升级已有安装时，先比对并保留自定义修改，再同步上面三个文件。运行 uv sync --locked，重新加载 MCP 和 Skill。工具列表同时出现 resume_capture 和 capture_documents 后即可使用新版。
 
 ## 百度账号授权
 
@@ -57,9 +57,21 @@
 
 > 继续上次的课程，只要百度现成文稿。空白就复查，仍无文稿的先跳过，最后告诉我缺哪几集。
 
-0.6.0 新增 `resume_capture(folder, archive_name, limit=10)`。archive_name 可省略。它先核实本地 Markdown，再按文件 ID 批量查询百度 file_meta，缺行才分页补查 file_video_list，找齐后提前结束。remote 会列出核对成功、变更、未查到和正文候选数量。正文候选仅用来比对去空白摘要值。网盘列表可能只返回字幕片段，也可能没有文字。播放器中的现成文稿仍需核对。离线核对清单时可传 `check_remote=false`。
+使用 `resume_capture(folder, archive_name, limit=10)`。archive_name 可省略。它先核实本地 Markdown，再按文件 ID 批量查询百度 file_meta，缺行才分页补查 file_video_list，找齐后提前结束。remote 会列出核对成功、变更、未查到和正文候选数量。正文候选仅用来比对去空白摘要值。网盘列表可能只返回字幕片段，也可能没有文字。播放器中的现成文稿仍需核对。离线核对清单时可传 `check_remote=false`。
+
+### 0.7.0 的独立文稿读取
+
+有待办时，视频核对和同目录文档查询并行执行。可用 `check_documents=false` 跳过文档查询。文档列表在当前进程缓存 5 分钟。查看 `document_check` 和 `documents`，同目录、同名且唯一的 DOC、DOCX 或 PDF 才会进入候选。文档查询失败仍可读取播放器。视频文件列表和摘要无法保证提供逐字稿。
+
+`capture_documents` 接受 folder、可选 archive_name、documents 和可选 expected_sha256。documents 形如 `{"123":"456"}`，键是视频 ID，值是独立文档 ID。每次 1–5 份，每份不超过 100 MiB。读取会占用百度文档解析额度。任务编号按文件版本记录在课程目录的 `.baidu-doc-*.json`。running 时使用原参数续查，partial 时逐项看 files。
+
+只有来自独立可信原稿的校验值才可作为 expected_sha256，例如以视频 ID 为键，值为去掉原稿标题和来源行、移除正文所有空白后按 UTF-8 计算的 SHA-256 小写十六进制值。文档首行与课名去空白一致时去掉首行。缺校验值只返回 needs_proof 预览，禁止用预览自身的哈希证明来源。同名课件、截断内容、短期链接、重复正文和不匹配的文档不自动归档。保存的 Markdown 同时注明视频和文档 ID。保存后重新 resume_capture。缺少证据可直接用播放器，用户要求免播放器时保留待补。
+
+### 播放器与耗时
 
 播放器助手用标题和面板 ID 核对课节，优先从当前选集直达下一节。遇到空白或旧面板，按观察次数和经过时间决定刷新和重开。无入口则跳过刷新。仍失败会保留原因，处理下一节。使用方法见 [播放器说明](references/computer-use.md)。
+
+短操作可合并读取和提交。切集或入口暂缺、面板加载各先复查一次，反复失败转入原有重试流程。控制报错先重新定位一次，仍失败时重新核对磁盘。每次提交追加到课程下的 `.baidu-timing.jsonl`，仅记录时间、课节 ID、结果和计数，不存正文或页面地址。steps、calls、switch_ms、blanks、relocations 和 elapsed_ms 均为当前助手在该课节截至提交前的累计值，save_ms 为服务端本次处理时间。计时写入失败不影响已保存的正文。完整测速应包含课节间的操作间隔，并单列准备与中断时间。
 
 课程目录中的 `.baidu-player.json` 保留每个未完成文件的观察次数、阶段和暂缓原因，不存文稿。中断后控制恢复时再调用 resume_capture，自动跳过已落盘的文件。未提交的内容需重新读取。每组结束时按 refill 补下一组。stop 表示可自动处理的队列已空，缺稿及冲突仍需看报告。需要复查暂缓项时传 `retry_ids=["123"]` 将对应项放回正常课节顺序。控制会话退出后没有后台任务。
 

@@ -127,8 +127,12 @@ def load_manifest(
     return directory, episodes
 
 
-def header(episode: Episode) -> str:
+def header(episode: Episode, document_id: str | None = None) -> str:
     title = " ".join(episode.title.splitlines())
+    if document_id is not None:
+        if not document_id.isdecimal():
+            raise ValueError("独立文档 ID 无效。")
+        return f"# {title}\n\n> 来源为百度网盘独立文稿，视频 ID 为 `{episode.fsid}`，文档 ID 为 `{document_id}`。\n\n"
     return f"# {title}\n\n> 来源为百度网盘播放器「文稿」，文件 ID 为 `{episode.fsid}`。\n\n"
 
 
@@ -141,6 +145,18 @@ def archive_path(directory: Path, episode: Episode) -> Path:
     return path
 
 
+def verified_body(episode: Episode, current: str) -> str:
+    prefix = header(episode)
+    if current.startswith(prefix):
+        return current[len(prefix) :].strip()
+    lines = current.split("\n", 4)
+    if len(lines) == 5:
+        doc = lines[2].split("`")[-2:-1]
+        if doc and doc[0].isdecimal() and current.startswith(header(episode, doc[0])):
+            return lines[4].strip()
+    return ""
+
+
 def archive_status(directory: Path, episode: Episode) -> str:
     path = archive_path(directory, episode)
     if not path.exists():
@@ -149,7 +165,7 @@ def archive_status(directory: Path, episode: Episode) -> str:
         return "conflict"
     current = path.read_text(encoding="utf-8")
     prefix = header(episode)
-    if current.startswith(prefix) and current[len(prefix) :].strip():
+    if verified_body(episode, current):
         return "saved"
     legacy_heading = prefix.split("\n", 1)[0] + "\n\n"
     if current.startswith(legacy_heading) and current[len(legacy_heading) :].strip():
@@ -157,12 +173,14 @@ def archive_status(directory: Path, episode: Episode) -> str:
     return "conflict"
 
 
-def save_transcript(directory: Path, episode: Episode, raw: str) -> dict[str, Any]:
+def save_transcript(
+    directory: Path, episode: Episode, raw: str, *, document_id: str | None = None
+) -> dict[str, Any]:
     body = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not body or "\x00" in body:
         raise ValueError("文稿为空或包含无效字符。")
     path = archive_path(directory, episode)
-    document = header(episode) + body + "\n"
+    document = header(episode, document_id) + body + "\n"
     try:
         atomic_write(path, document)
     except FileExistsError:

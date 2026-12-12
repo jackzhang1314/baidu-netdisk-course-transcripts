@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "baidu-course-mcp"
-version = "0.6.0"
+version = "0.7.0"
 description = "Archive Baidu Netdisk course transcripts as local Markdown"
 readme = "README.md"
 requires-python = ">=3.11"
